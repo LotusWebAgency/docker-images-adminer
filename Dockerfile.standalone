@@ -1,0 +1,116 @@
+# syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# DRIVERS=all builds every database Adminer supports. DRIVERS=mysql builds the
+# MySQL/MariaDB-only image: upstream's MySQL-only adminer.php, no driver
+# plugins, no extra extensions, no Oracle Instant Client.
+ARG DRIVERS=all
+
+# Oracle's Instant Client is ~100 MB of the image and only the (beta) Oracle
+# driver needs it — build with --build-arg WITH_ORACLE=false to drop it. It is
+# amd64-only: the arm64 build never installs it, whatever this says.
+ARG WITH_ORACLE=true
+
+# baseline or v3 (x86-64-v3 / armv9-a): v3 builds on the -v3 php images. CI passes it per
+# matrix leg.
+ARG UARCH=baseline
+
+# The kit commit kit/ was vendored from (kit/KIT_REF); CI passes it, tests.sh checks the two agree.
+ARG KIT_REF=0000000000000000000000000000000000000000
+
+FROM lotuswebagency/php:8.5-ext-builder AS ext-builder-baseline
+FROM lotuswebagency/php:8.5-ext-builder-v3 AS ext-builder-v3
+FROM ext-builder-${UARCH} AS ext-builder
+
+FROM lotuswebagency/php:8.5-cli AS php-baseline
+FROM lotuswebagency/php:8.5-cli-v3 AS php-v3
+
+FROM ext-builder AS ext-all
+ARG TARGETARCH
+ARG WITH_ORACLE
+COPY build/ext.sh /usr/local/bin/build-ext
+RUN set -eu; \
+    oracle="$WITH_ORACLE"; \
+    [ "$TARGETARCH" = amd64 ] || oracle=false; \
+    sh /usr/local/bin/build-ext "$oracle"
+
+FROM scratch AS ext-mysql
+WORKDIR /out
+
+FROM ext-${DRIVERS} AS ext
+
+FROM php-${UARCH}
+ARG DRIVERS
+ARG UARCH
+ARG KIT_REF
+
+# OCI metadata. CI adds revision/version/created on top of these.
+LABEL org.opencontainers.image.title="adminer (standalone)" \
+      org.opencontainers.image.description="Adminer 6 with ten database drivers (Oracle on amd64 only) — PHP's built-in server on :8080. Parallel zstd/gzip dumps, native mysqldump/pg_dump export, fast restore." \
+      org.opencontainers.image.url="https://hub.docker.com/r/lotuswebagency/adminer" \
+      org.opencontainers.image.documentation="https://github.com/LotusWebAgency/docker-images-adminer#readme" \
+      org.opencontainers.image.source="https://github.com/LotusWebAgency/docker-images-adminer" \
+      org.opencontainers.image.vendor="Lotus Web Agency" \
+      org.opencontainers.image.authors="Vasilii Dementev https://vasiliidementev.com" \
+      org.opencontainers.image.licenses="MIT AND (Apache-2.0 OR GPL-2.0-only)" \
+      com.lotuswebagency.kit-ref="${KIT_REF}" \
+      com.lotuswebagency.uarch="${UARCH}"
+
+# Root for the install steps only; the image runs as www-data.
+USER root
+
+COPY --from=ext /out/ /
+COPY ./docker-entrypoint.sh /usr/local/bin/
+
+# The base already carries the MySQL/MariaDB and PostgreSQL 18 clients, zstd, and the
+# extensions for MySQL, PostgreSQL and SQLite. On top of that, all drivers swaps the
+# PostgreSQL client for 19 and adds MS SQL (pdo_dblib + FreeTDS), Oracle (oci8 + Instant
+# Client, amd64 only) and MongoDB (the base's shared mongodb module). ClickHouse,
+# Elasticsearch, Redis and SimpleDB speak HTTP or raw sockets and need no extension.
+RUN set -eux; \
+    apk add --no-cache mariadb-connector-c pigz; \
+    # The base's MariaDB client looks for its auth plugins in a directory no
+    # package fills, so it cannot log in to MySQL 8's caching_sha2_password
+    # accounts. mariadb-connector-c ships them; point the client there. Appended,
+    # so the base's [client-mariadb] section (TLS preferred, certificate not
+    # verified) stays.
+    printf '\n[client]\nplugin-dir=/usr/lib/mariadb/plugin\n' >> /etc/my.cnf; \
+    if [ "$DRIVERS" = "all" ]; then \
+        # The base's PostgreSQL 18 client refuses to dump a 19 server; a 19 client dumps
+        # every older one too. libpq (and with it PHP's pgsql and pdo_pgsql) moves to 19.
+        apk del --no-cache postgresql-18-client postgresql-18-client-base libpq-18; \
+        apk add --no-cache freetds sqlite postgresql-19-client; \
+        if [ -d /opt/oracle/instantclient ]; then apk add --no-cache libaio; ldconfig; fi; \
+        php-ext-enable mongodb; \
+    fi; \
+    chmod +x /usr/local/bin/docker-entrypoint.sh
+
+# Config files
+COPY ./conf/php.ini /usr/local/etc/php/conf.d/999-php.ini
+COPY ./conf/php-standalone.ini /usr/local/etc/php/conf.d/999-standalone.ini
+# Owned by root and read-only to www-data: nothing writes here at runtime (sessions, the query log and
+# the work files go to /tmp), so a file-write bug in a page cannot turn into code execution.
+COPY --chown=root:root --chmod=u=rwX,go=rX /app /app
+
+RUN set -eux; \
+    # The base image creates /app for www-data; the directory itself has to be root's as well.
+    chown root:root /app; \
+    chmod 755 /app; \
+    if [ "$DRIVERS" = "mysql" ]; then \
+        mv /app/adminer-mysql.php /app/adminer.php; \
+        rm -rf /app/adminer-drivers; \
+    else \
+        rm /app/adminer-mysql.php; \
+    fi
+
+# Final stage, last: strips setuid/setgid bits, removes the busybox applets with no job here,
+# and clears the apk cache, docs and /tmp.
+RUN --mount=type=bind,source=kit/harden.sh,target=/mnt/harden.sh \
+    sh /mnt/harden.sh
+
+HEALTHCHECK --interval=15s --timeout=3s --retries=3 \
+    CMD curl --fail --silent "http://127.0.0.1:${ADMINER_PORT:-8080}/ping.php" || exit 1
+
+USER www-data
+EXPOSE 8080
+# -s: stay a subreaper when something else (`init: true`) already is PID 1.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/usr/local/bin/docker-entrypoint.sh"]
+CMD ["standalone"]

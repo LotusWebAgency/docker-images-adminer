@@ -1,0 +1,176 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "40 3 * * 1" # weekly rebuild: fresh php base layers, Wolfi base and package updates
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The pinned Wolfi digest must carry Chainguard's keyless signature before anything builds on
+  # it. Identity and issuer are the ones Chainguard documents for its public images (the
+  # "Provenance" tab of https://images.chainguard.dev/directory/image/wolfi-base).
+  verify-base:
+    name: verify base image signature
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+
+      - name: Verify the pinned base digest
+        run: |
+          set -euo pipefail
+          refs="$(grep -ohE 'cgr\.dev/chainguard/wolfi-base:[^@" ]+@sha256:[a-f0-9]{64}' Dockerfile.nginx | sort -u)"
+          [ -n "$refs" ] || { echo "no pinned wolfi-base reference found in Dockerfile.nginx" >&2; exit 1; }
+          while read -r ref; do
+            echo "verifying ${ref%%:*}@${ref##*@}"
+            for attempt in 1 2 3; do
+              cosign verify "${ref%%:*}@${ref##*@}" \
+                --certificate-identity-regexp '^https://github\.com/chainguard-images/images/\.github/workflows/release\.yaml@refs/heads/main$' \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null && break
+              [ "$attempt" -lt 3 ] || exit 1
+              sleep $((attempt * 10))
+            done
+          done <<<"$refs"
+
+  # Twelve legs: six images (three flavors, each with every driver or MySQL only) at both
+  # microarchitecture levels. Each leg builds linux/amd64 and linux/arm64.
+  build:
+    name: build (${{ matrix.variant }}, ${{ matrix.uarch }})
+    needs: verify-base
+    strategy:
+      fail-fast: false
+      matrix:
+        uarch: [baseline, v3]
+        variant: [nginx, standalone, fpm, mysql-only-nginx, mysql-only-standalone, mysql-only-fpm]
+        include:
+          # `legacy` keeps the old mysql-* tags pointing at the same digest as the baseline
+          # legs; drop those lines once nobody pulls them any more. They are full images
+          # despite the name: the MySQL-only build is mysql-only-*.
+          - variant: nginx
+            flavor: nginx
+            drivers: all
+            legacy: mysql-nginx
+            latest: "true"
+          - variant: standalone
+            flavor: standalone
+            drivers: all
+            legacy: mysql-standalone
+            latest: "false"
+          - variant: fpm
+            flavor: fpm
+            drivers: all
+            legacy: mysql-fpm
+            latest: "false"
+          - variant: mysql-only-nginx
+            flavor: nginx
+            drivers: mysql
+            legacy: ""
+            latest: "false"
+          - variant: mysql-only-standalone
+            flavor: standalone
+            drivers: mysql
+            legacy: ""
+            latest: "false"
+          - variant: mysql-only-fpm
+            flavor: fpm
+            drivers: mysql
+            legacy: ""
+            latest: "false"
+    uses: LotusWebAgency/docker-images-workflows/.github/workflows/build-image.yml@v1
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      namespace: lotuswebagency
+      image: adminer
+      # Docker Hub credentials are secrets of the `release` environment, which
+      # only `main` may enter; the job enters it only when it publishes, so
+      # pull requests never see them.
+      environment: release
+      dockerfile: Dockerfile.${{ matrix.flavor }}
+      push: ${{ github.event_name != 'pull_request' }}
+      platforms: linux/amd64,linux/arm64
+      timeout-minutes: 120 # QEMU arm64 compile of nginx and the driver extensions on the publish leg
+      uarch: ${{ matrix.uarch }}
+      cache-scope: ${{ matrix.variant }}
+      # The base's packages and Wolfi's libraries float within the pinned base digest, and the
+      # compiled nginx is invisible to Trivy: also fail on anything in CISA's KEV catalog
+      # (fixable or not) and on AGPL licenses, beyond the shared fixable CRITICAL/HIGH gate.
+      # Trivy and both gates scan the linux/amd64 image; the arm64 image is only smoke-tested.
+      kev-gate: true
+      license-gate: true
+      # UARCH and KIT_REF are added by the workflow.
+      build-args: DRIVERS=${{ matrix.drivers }}
+      # $IMAGE is set by the reusable workflow; FLAVOR picks which of tests.sh's three suites
+      # runs against it, DRIVERS which driver set. The suite covers the flavor-specific checks,
+      # the read-only / cap-drop runs and, on the native architecture, restore.php and the
+      # native exports against MySQL and PostgreSQL containers. The ELF audit and the
+      # microarchitecture gate are the separate steps below, not part of tests.sh.
+      test-command: FLAVOR=${{ matrix.flavor }} DRIVERS=${{ matrix.drivers }} ./tests.sh
+      # nginx is compiled here, so its gate is checked in the nginx flavors; the others take
+      # theirs from the php base and are checked through php.
+      uarch-command: kit/uarch.sh "$IMAGE" "$UARCH" ${{ matrix.flavor == 'nginx' && '/usr/bin/nginx' || '/usr/local/bin/php' }} -v
+      # The audit runs on the amd64 test image and on the arm64 smoke image, on every flavor:
+      # /usr/bin/nginx where nginx is compiled here (nginx flavors) and the PHP extension
+      # directory, which holds pdo_dblib and oci8 (compiled by build/ext.sh; oci8 on amd64
+      # only) next to the extensions of the php base. The directory name carries PHP's API
+      # number, which stays the same through 8.5.x; a new PHP major fails the step loudly.
+      elf-audit: true
+      elf-audit-paths: ${{ matrix.flavor == 'nginx' && '/usr/bin/nginx ' || '' }}/usr/local/lib/php/extensions/no-debug-non-zts-20250925
+      # Functional only: QEMU proves neither BTI/PAC nor Neoverse tuning (the arm64 ELF audit
+      # above reads the code). Oracle is amd64-only; the suite asserts its absence on arm64.
+      arm64-smoke: FLAVOR=${{ matrix.flavor }} DRIVERS=${{ matrix.drivers }} TESTS=smoke ./tests.sh
+      # Adminer's own version, read out of the vendored app in the image that
+      # just passed the tests, gives 6.3.3-<variant> and 6.3-<variant> next to
+      # the moving variant tags (-v3 is appended to every tag of a v3 leg).
+      version-command: >-
+        docker run --rm --network none --entrypoint sh "$IMAGE"
+        -c "grep -m1 -oaE '@version [0-9.]+' /app/adminer.php | cut -d' ' -f2"
+      version-tag-suffix: -${{ matrix.variant }}
+      tags: |
+        type=raw,value=${{ matrix.variant }}
+        type=raw,value=${{ matrix.legacy }},enable=${{ matrix.legacy != '' && matrix.uarch == 'baseline' }}
+        type=raw,value=latest,enable=${{ matrix.latest }}
+      labels: |
+        org.opencontainers.image.title=adminer (${{ matrix.variant }}${{ matrix.uarch == 'v3' && '-v3' || '' }})
+        org.opencontainers.image.description=${{ matrix.drivers == 'mysql' && 'Adminer 6 for MySQL and MariaDB only — the lightest build: parallel zstd/gzip dumps, native mysqldump export, fast restore.' || 'Adminer 6 for MySQL, PostgreSQL, SQLite, MS SQL, Oracle (amd64), MongoDB, ClickHouse, Elasticsearch, Redis and SimpleDB — parallel zstd/gzip dumps, fast restore, hardening.' }}
+        org.opencontainers.image.url=https://hub.docker.com/r/lotuswebagency/adminer
+        org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}#readme
+        org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+        org.opencontainers.image.revision=${{ github.sha }}
+        org.opencontainers.image.vendor=Lotus Web Agency
+        org.opencontainers.image.authors=Vasilii Dementev https://vasiliidementev.com
+        org.opencontainers.image.licenses=MIT
+    # Environment secrets resolve in the called job only when the caller inherits secrets
+    # (actions/runner#4453).
+    secrets: inherit
+
+  # The overview is documentation, so one failed leg must not keep it stale on Docker Hub.
+  sync-description:
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    needs: build
+    uses: LotusWebAgency/docker-images-workflows/.github/workflows/sync-description.yml@v1
+    with:
+      namespace: lotuswebagency
+      image: adminer
+      environment: release
+      # Docker Hub caps this at 100 characters.
+      short-description: "Adminer 6 with ten database drivers (Oracle on amd64 only), native parallel dumps and fast restore."
+    secrets: inherit

@@ -1,0 +1,160 @@
+# syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# DRIVERS=all builds every database Adminer supports. DRIVERS=mysql builds the
+# MySQL/MariaDB-only image: upstream's MySQL-only adminer.php, no driver
+# plugins, no extra extensions, no Oracle Instant Client.
+ARG DRIVERS=all
+
+# Oracle's Instant Client is ~100 MB of the image and only the (beta) Oracle
+# driver needs it — build with --build-arg WITH_ORACLE=false to drop it. It is
+# amd64-only: the arm64 build never installs it, whatever this says.
+ARG WITH_ORACLE=true
+
+# baseline or v3 (x86-64-v3 / armv9-a). v3 builds on the -v3 php images and
+# compiles nginx for the same level; CI passes it per matrix leg.
+ARG UARCH=baseline
+
+# The family Wolfi base (kit/wolfi-base.digest), used by the nginx build stage only; the image
+# itself is lotuswebagency/php. CI verifies its Chainguard signature before building.
+ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:a3d83c66a74e1b56efd55040a69a92e1f7b6d23176636e404379be291b7902f2
+
+# nginx mainline, compiled here with the family kit. The sha256 is of the tarball at the URL
+# below; update both in one commit. Source: https://nginx.org/download/ (latest mainline).
+ARG NGINX_VERSION=1.31.11
+ARG NGINX_SHA256=70a9423c0adb82c6092ce2aed7b724c0fb5a50ca15749b1be36f5d76eb19915e
+
+# The kit commit kit/ was vendored from (kit/KIT_REF); CI passes it, tests.sh checks the two agree.
+ARG KIT_REF=0000000000000000000000000000000000000000
+
+FROM lotuswebagency/php:8.5-ext-builder AS ext-builder-baseline
+FROM lotuswebagency/php:8.5-ext-builder-v3 AS ext-builder-v3
+FROM ext-builder-${UARCH} AS ext-builder
+
+FROM lotuswebagency/php:8.5-fpm AS php-baseline
+FROM lotuswebagency/php:8.5-fpm-v3 AS php-v3
+
+FROM ${WOLFI_IMAGE} AS nginx-build
+ARG NGINX_VERSION
+ARG NGINX_SHA256
+ARG UARCH
+# GCC_SPEC_FILE switches off Wolfi's default hardening so kit/cflags.sh decides every flag.
+ENV GCC_SPEC_FILE=no-hardening.spec COMPILER=gcc
+RUN apk upgrade --no-cache \
+    && apk add --no-cache build-base bash curl patch pcre2-dev openssl-4.0-dev zlib-dev
+COPY kit/arch.sh kit/cflags.sh kit/isa-gate-x86-64-v3.c kit/nginx-build.sh /kit/
+# No third-party modules: this nginx only compresses with gzip. The error and access log paths
+# are compiled in as the container's streams, because nginx opens them before it reads the
+# config. Temp paths live under /tmp/nginx (the entrypoint creates it): the only writable
+# place of a read-only container.
+RUN set -eux; \
+    VERSION="$NGINX_VERSION" UARCH="$UARCH" ISA_GATE_IMAGE=adminer \
+    TARBALL_URL="https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz" TARBALL_SHA256="$NGINX_SHA256" \
+    CONFIGURE_EXTRA="--error-log-path=/dev/stderr --http-log-path=/dev/stdout --pid-path=/run/nginx.pid --lock-path=/run/nginx.lock --http-client-body-temp-path=/tmp/nginx/body --http-fastcgi-temp-path=/tmp/nginx/fastcgi_temp --http-proxy-temp-path=/tmp/nginx/proxy --http-uwsgi-temp-path=/tmp/nginx/uwsgi --http-scgi-temp-path=/tmp/nginx/scgi" \
+    /kit/nginx-build.sh nginx
+
+FROM ext-builder AS ext-all
+ARG TARGETARCH
+ARG WITH_ORACLE
+COPY build/ext.sh /usr/local/bin/build-ext
+RUN set -eu; \
+    oracle="$WITH_ORACLE"; \
+    [ "$TARGETARCH" = amd64 ] || oracle=false; \
+    sh /usr/local/bin/build-ext "$oracle"
+
+FROM scratch AS ext-mysql
+WORKDIR /out
+
+FROM ext-${DRIVERS} AS ext
+
+FROM php-${UARCH}
+ARG DRIVERS
+ARG UARCH
+ARG KIT_REF
+ARG NGINX_VERSION
+
+# OCI metadata. CI adds revision/version/created on top of these.
+LABEL org.opencontainers.image.title="adminer (nginx)" \
+      org.opencontainers.image.description="Adminer 6 with ten database drivers (Oracle on amd64 only) — nginx + php-fpm on :8080. Parallel zstd/gzip dumps, native mysqldump/pg_dump export, fast restore." \
+      org.opencontainers.image.url="https://hub.docker.com/r/lotuswebagency/adminer" \
+      org.opencontainers.image.documentation="https://github.com/LotusWebAgency/docker-images-adminer#readme" \
+      org.opencontainers.image.source="https://github.com/LotusWebAgency/docker-images-adminer" \
+      org.opencontainers.image.vendor="Lotus Web Agency" \
+      org.opencontainers.image.authors="Vasilii Dementev https://vasiliidementev.com" \
+      org.opencontainers.image.licenses="MIT AND (Apache-2.0 OR GPL-2.0-only) AND BSD-2-Clause" \
+      com.lotuswebagency.kit-ref="${KIT_REF}" \
+      com.lotuswebagency.uarch="${UARCH}" \
+      com.lotuswebagency.nginx.version="${NGINX_VERSION}"
+
+# nginx's master needs root to bind and drop to www-data, and php-fpm's pool
+# switches to www-data itself.
+USER root
+
+COPY --from=ext /out/ /
+COPY --from=nginx-build /out/rootfs/ /
+COPY ./docker-entrypoint.sh /usr/local/bin/
+
+# The base already carries the MySQL/MariaDB and PostgreSQL 18 clients, zstd, and the
+# extensions for MySQL, PostgreSQL and SQLite. On top of that, all drivers swaps the
+# PostgreSQL client for 19 and adds MS SQL (pdo_dblib + FreeTDS), Oracle (oci8 + Instant
+# Client, amd64 only) and MongoDB (the base's shared mongodb module). ClickHouse,
+# Elasticsearch, Redis and SimpleDB speak HTTP or raw sockets and need no extension.
+# nginx's runtime libraries come from Wolfi packages, resolved from what the binary links
+# against (so: names); the base ships them already, so this only guards against drift.
+RUN --mount=from=nginx-build,source=/out/runtime-dependencies,target=/tmp/runtime-dependencies \
+    set -eux; \
+    apk add --no-cache \
+        $(cat /tmp/runtime-dependencies) \
+        mariadb-connector-c \
+        pigz; \
+    # The base's MariaDB client looks for its auth plugins in a directory no
+    # package fills, so it cannot log in to MySQL 8's caching_sha2_password
+    # accounts. mariadb-connector-c ships them; point the client there. Appended,
+    # so the base's [client-mariadb] section (TLS preferred, certificate not
+    # verified) stays.
+    printf '\n[client]\nplugin-dir=/usr/lib/mariadb/plugin\n' >> /etc/my.cnf; \
+    if [ "$DRIVERS" = "all" ]; then \
+        # The base's PostgreSQL 18 client refuses to dump a 19 server; a 19 client dumps
+        # every older one too. libpq (and with it PHP's pgsql and pdo_pgsql) moves to 19.
+        apk del --no-cache postgresql-18-client postgresql-18-client-base libpq-18; \
+        apk add --no-cache freetds sqlite postgresql-19-client; \
+        if [ -d /opt/oracle/instantclient ]; then apk add --no-cache libaio; ldconfig; fi; \
+        php-ext-enable mongodb; \
+    fi; \
+    chmod +x /usr/local/bin/docker-entrypoint.sh; \
+    rm -rf /usr/local/etc/php-fpm.d
+
+# Config files
+COPY ./conf/php.ini /usr/local/etc/php/conf.d/999-php.ini
+COPY ./conf/www.conf /usr/local/etc/php-fpm.conf
+COPY ./conf/nginx.conf /etc/nginx/nginx.conf
+# Owned by root and read-only to www-data: nothing writes here at runtime (sessions, the query log and
+# the work files go to /tmp), so a file-write bug in a page cannot turn into code execution.
+COPY --chown=root:root --chmod=u=rwX,go=rX /app /app
+
+RUN set -eux; \
+    # The base image creates /app for www-data; the directory itself has to be root's as well.
+    chown root:root /app; \
+    chmod 755 /app; \
+    if [ "$DRIVERS" = "mysql" ]; then \
+        mv /app/adminer-mysql.php /app/adminer.php; \
+        rm -rf /app/adminer-drivers; \
+    else \
+        rm /app/adminer-mysql.php; \
+    fi; \
+    # Build-time gate: a typo in the baked config fails the build instead of a deploy. nginx -t
+    # runs as root and leaves its pid file and temp dirs behind.
+    mkdir -p /tmp/nginx; \
+    nginx -t; \
+    rm -rf /run/nginx.pid /run/nginx.lock /tmp/nginx
+
+# Final stage, last: strips setuid/setgid bits, removes the busybox applets with no job here,
+# and clears the apk cache, docs and /tmp.
+RUN --mount=type=bind,source=kit/harden.sh,target=/mnt/harden.sh \
+    sh /mnt/harden.sh
+
+HEALTHCHECK --interval=15s --timeout=3s --retries=3 \
+    CMD curl --fail --silent http://127.0.0.1:8080/ping.php || exit 1
+
+EXPOSE 8080
+# -s: stay a subreaper when something else (`init: true`) already is PID 1.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/usr/local/bin/docker-entrypoint.sh"]
+CMD ["nginx"]
