@@ -157,7 +157,7 @@ jobs:
         org.opencontainers.image.revision=${{ github.sha }}
         org.opencontainers.image.vendor=Lotus Web Agency
         org.opencontainers.image.authors=Vasilii Dementev https://vasiliidementev.com
-        org.opencontainers.image.licenses=MIT
+        org.opencontainers.image.licenses=${{ matrix.flavor == 'nginx' && 'MIT AND (Apache-2.0 OR GPL-2.0-only) AND BSD-2-Clause' || 'MIT AND (Apache-2.0 OR GPL-2.0-only)' }}
     # Environment secrets resolve in the called job only when the caller inherits secrets
     # (actions/runner#4453).
     secrets: inherit
