@@ -65,6 +65,14 @@ case "$(docker info -f '{{.Architecture}}')-$ARCH" in
     x86_64-amd64|aarch64-arm64) EMULATED=0; QEMU_NOISE='^$' ;;
     *) EMULATED=1; QEMU_NOISE='io_setup\(\) failed' ;;
 esac
+# QEMU user-mode crashes in about half of the starts once PHP's JIT is on ("QEMU internal
+# SIGSEGV {code=ACCERR}", exit 139), so emulated runs mount an ini that turns the JIT off.
+QEMU_INI=""
+if [ "$EMULATED" = 1 ]; then
+    QEMU_INI="$(mktemp "${TMPDIR:-/tmp}/lwa-adminer-qemu-XXXXXX.ini")"
+    printf 'opcache.jit = disable\n' > "$QEMU_INI"
+    chmod 644 "$QEMU_INI"
+fi
 echo "Testing image: $IMAGE ($FLAVOR, DRIVERS=$DRIVERS, $ARCH, uarch=${UARCH:-none}, TESTS=$TESTS)"
 
 # Every database Adminer can reach needs either a PHP extension or, for the
@@ -185,6 +193,9 @@ RESTORE_TMP=""
 start() {
     name="$P-$1"; shift
     docker rm -f "$name" > /dev/null 2>&1 || true
+    if [ -n "$QEMU_INI" ]; then
+        set -- --mount "type=bind,src=$QEMU_INI,dst=/usr/local/etc/php/conf.d/zz-qemu-nojit.ini,readonly" "$@"
+    fi
     docker run -d --name "$name" --label claude.adhoc=1 --health-interval 2s --health-timeout 30s "$@" > /dev/null
     STARTED="$STARTED $name"
     # If it never goes healthy the checks below will report the real failure.
@@ -199,6 +210,9 @@ cleanup() {
     fi
     if [ -n "${RESTORE_TMP:-}" ]; then
         rm -rf "$RESTORE_TMP"
+    fi
+    if [ -n "$QEMU_INI" ]; then
+        rm -f "$QEMU_INI"
     fi
 }
 trap cleanup EXIT
