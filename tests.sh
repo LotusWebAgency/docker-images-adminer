@@ -89,6 +89,12 @@ oracle_expected() { [ "$DRIVERS" = all ] && [ "$ARCH" = amd64 ]; }
 
 check_extensions() {
     MODS="$(docker exec "$1" php -m 2>/dev/null || true)"
+    # Under QEMU php -m now and then dies and prints nothing; one empty answer is not a verdict.
+    _try=1
+    while [ "$EMULATED" = 1 ] && [ -z "$MODS" ] && [ "$_try" -lt 3 ]; do
+        _try=$((_try + 1))
+        MODS="$(docker exec "$1" php -m 2>/dev/null || true)"
+    done
     if [ "$DRIVERS" = "mysql" ]; then exts=$MYSQL_EXTENSIONS; else exts=$ALL_EXTENSIONS; fi
     if oracle_expected; then exts="$exts oci8"; fi
     for ext in $exts; do
