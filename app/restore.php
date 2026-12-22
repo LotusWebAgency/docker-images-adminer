@@ -7,14 +7,17 @@
  * to the native CLI:
  *
  *   MySQL/MariaDB   decompressor | mysql --defaults-extra-file=…
- *   PostgreSQL      decompressor | psql -1 -v ON_ERROR_STOP=1 -f -
+ *   PostgreSQL      { BEGIN; decompressor; COMMIT; SELECT <sentinel>; } | psql -v ON_ERROR_STOP=1 -f -
  *
  * Failure semantics:
  *   - PostgreSQL restores run in one transaction: the stream is `BEGIN;`, the
  *     dump, `COMMIT;`, and the COMMIT is only sent when the decompressor finished
  *     cleanly, so an error, or a compressed dump that turns out truncated or
  *     corrupt, rolls everything back (psql ending with the transaction open
- *     makes the server roll it back). One exception: plain pg_dump output that
+ *     makes the server roll it back). A restore only counts as done when psql
+ *     also printed a random sentinel after the COMMIT, from outside any open
+ *     transaction: a dump that ends inside a COPY block swallows the COMMIT as
+ *     data and psql still exits 0. One exception: plain pg_dump output that
  *     contains large objects carries its own BEGIN/COMMIT around them, so a later
  *     failure can leave what came before that COMMIT committed. And because it
  *     is one transaction, CREATE INDEX CONCURRENTLY, VACUUM and the like in a
@@ -355,6 +358,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                 // even inside a COPY block, and -1 would commit what it got; with
                 // no COMMIT the server rolls the open transaction back when psql
                 // exits. The pipeline status, via pipefail, reports the failure.
+                // A plain dump cut inside a COPY block is a clean end for psql
+                // too, and the trailing COMMIT; would be swallowed as COPY data,
+                // so a sentinel SELECT follows it: no sentinel in the output, no
+                // success, whatever the exit code. -At prints it as a bare line.
+                // It returns no row while a transaction that wrote something is
+                // still open, so a COMMIT that a cut-off statement parsed as
+                // something else (`... AS COMMIT;`) does not count either.
                 //
                 // The connection parameters are PG* variables, never a
                 // --dbname argument, which libpq would parse as a connection
@@ -369,10 +379,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                 // restricted mode (and \unrestrict with the dump's key is the way
                 // out), so sed drops exactly those two lines.
                 $key = bin2hex(random_bytes(16));
+                $sentinel = 'restore-ok-' . bin2hex(random_bytes(16));
                 $script = sprintf(
                     "set -o pipefail; { printf '%%s\\n' %s; printf 'BEGIN;\\n'; %s < %s | sed -e %s -e %s -e %s -e %s; rc=\$?;"
-                    . " if [ \"\$rc\" -eq 0 ]; then printf '\\n%%s\\nCOMMIT;\\n' %s; fi; exit \"\$rc\"; }"
-                    . ' | /usr/bin/psql -X --no-password --quiet -v ON_ERROR_STOP=1 -f -',
+                    . " if [ \"\$rc\" -eq 0 ]; then printf '\\n%%s\\nCOMMIT;\\n%%s\\n' %s %s; fi; exit \"\$rc\"; }"
+                    . ' | /usr/bin/psql -X --no-password --quiet -At -v ON_ERROR_STOP=1 -f -',
                     escapeshellarg('\\restrict ' . $key),
                     $decomp,
                     escapeshellarg($staged),
@@ -380,7 +391,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                     escapeshellarg('$!N'),
                     escapeshellarg('${/^\\\\unrestrict [[:alnum:]]*\\n\\{0,1\\}$/d}'),
                     escapeshellarg('P;D'),
-                    escapeshellarg('\\unrestrict ' . $key)
+                    escapeshellarg('\\unrestrict ' . $key),
+                    escapeshellarg("SELECT '$sentinel' WHERE pg_current_xact_id_if_assigned() IS NULL;")
                 );
             }
 
@@ -395,6 +407,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                 $limit = 14400;
             }
             $startedAt = microtime(true);
+            // PHP 8.5's sapi_activate resets the request time, so under FPM
+            // REQUEST_TIME_FLOAT is the accept-time value only because the
+            // .user.ini lookup calls sapi_get_request_time before the body is
+            // read. An empty user_ini.filename, or a proxy that sends no
+            // DOCUMENT_ROOT, would make the deadline count from after the upload.
             $requestStart = (float)($_SERVER['REQUEST_TIME_FLOAT'] ?? $startedAt);
             if ($requestStart > $startedAt) {
                 $requestStart = $startedAt;
@@ -404,7 +421,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
 
             // setsid: the pipeline is its own process group (and keeps the pid
             // of the shell), so a timeout can take all of it down at once.
-            $proc = proc_open(
+            // The upload alone may have used the whole limit: do not start.
+            $expired = microtime(true) > $deadline;
+            $proc = $expired ? false : proc_open(
                 ['/usr/bin/setsid', '/bin/sh', '-c', $script],
                 [
                     0 => ['pipe', 'r'],
@@ -416,7 +435,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                 $env
             );
 
-            if (!is_resource($proc)) {
+            if ($expired) {
+                $msg = sprintf(
+                    "Restore STOPPED: the request ran longer than %d s (upload included) before the client was started.\n"
+                    . "  file: %s (%s, %s)\n"
+                    . "  Nothing was restored.\n",
+                    $limit,
+                    $_FILES['dump']['name'],
+                    fmtBytes($stagedSize),
+                    $fmt
+                );
+            } elseif (!is_resource($proc)) {
                 $msg = 'proc_open failed — could not start restore pipeline.';
             } else {
                 fclose($pipes[0]);
@@ -487,6 +516,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                 $stdout = ($dropped[1] ? sprintf("[%s of earlier output not shown]\n", fmtBytes($dropped[1])) : '') . $outBuf[1];
                 $stderr = ($dropped[2] ? sprintf("[%s of earlier output not shown]\n", fmtBytes($dropped[2])) : '') . $outBuf[2];
 
+                $committed = false;
+                if ($engine === 'pgsql') {
+                    $stdout = str_replace($sentinel . "\n", '', $stdout, $committed);
+                    $committed = $committed > 0;
+                }
+
                 $elapsed = microtime(true) - $startedAt;
 
                 if ($timedOut) {
@@ -498,6 +533,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                             : "  Statements that already ran stay applied.\n")
                         . "\n--- $clientName stdout ---\n%s\n--- $clientName stderr ---\n%s",
                         $limit,
+                        $_FILES['dump']['name'],
+                        fmtBytes($stagedSize),
+                        $fmt,
+                        $stdout, $stderr
+                    );
+                } elseif ($rc === 0 && $engine === 'pgsql' && !$committed) {
+                    $msg = sprintf(
+                        "Restore FAILED (exit code 0, %.2f s).\n"
+                        . "  file: %s (%s, %s)\n"
+                        . "  psql finished without confirming the COMMIT: the dump ended inside a COPY block or was truncated. Nothing was committed.\n"
+                        . "\n--- $clientName stdout ---\n%s\n--- $clientName stderr ---\n%s",
+                        $elapsed,
                         $_FILES['dump']['name'],
                         fmtBytes($stagedSize),
                         $fmt,

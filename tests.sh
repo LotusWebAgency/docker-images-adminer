@@ -89,6 +89,12 @@ oracle_expected() { [ "$DRIVERS" = all ] && [ "$ARCH" = amd64 ]; }
 
 check_extensions() {
     MODS="$(docker exec "$1" php -m 2>/dev/null || true)"
+    # Under QEMU php -m now and then dies and prints nothing; one empty answer is not a verdict.
+    _try=1
+    while [ "$EMULATED" = 1 ] && [ -z "$MODS" ] && [ "$_try" -lt 3 ]; do
+        _try=$((_try + 1))
+        MODS="$(docker exec "$1" php -m 2>/dev/null || true)"
+    done
     if [ "$DRIVERS" = "mysql" ]; then exts=$MYSQL_EXTENSIONS; else exts=$ALL_EXTENSIONS; fi
     if oracle_expected; then exts="$exts oci8"; fi
     for ext in $exts; do
@@ -542,7 +548,7 @@ test_restore() {
     PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
     check "restore pgsql: a logged-in session gets the form with a CSRF token" '[ -n "$PGTOK" ]'
     out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres restoredb "$RT/ok-pg.sql.gz" "$PGTOK")"
-    check "restore pgsql: a logged-in session restores a pg_dump-style gzip dump" 'printf "%s" "$out" | grep -q "Restore completed" && [ "$(pg_count ok_pg)" = 2 ]'
+    check "restore pgsql: a logged-in session restores a pg_dump-style gzip dump" 'printf "%s" "$out" | grep -q "Restore completed" && ! printf "%s" "$out" | grep -q "restore-ok-" && [ "$(pg_count ok_pg)" = 2 ]'
 
     PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
     docker exec "$adm" rm -f /tmp/pwned
@@ -629,6 +635,22 @@ test_restore() {
     out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres restoredb "$RT/copy-pg.sql.gz.cut" "$PGTOK")"
     check "restore pgsql: a .gz cut inside a COPY block is a failure, the table and its rows are not committed" \
         'printf "%s" "$out" | grep -q "Restore FAILED" && [ -z "$(pg_count copy_pg)" ]'
+
+    # A plain dump cut inside a COPY block, no \. : psql swallows the trailing COMMIT; as COPY rows and exits 0.
+    # Only the sentinel after the COMMIT tells it apart from a restore.
+    { printf 'CREATE TABLE cut_copy_pg (v text);\nCOPY cut_copy_pg (v) FROM stdin;\n'; seq 1 30000 | awk '{ printf "row-%d-%d\n", $1, $1 * 7919 }'; } > "$RT/cut-copy-pg.sql"
+    PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
+    out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres restoredb "$RT/cut-copy-pg.sql" "$PGTOK")"
+    check "restore pgsql: a plain .sql cut inside a COPY block is a failure, the table is not committed" \
+        'printf "%s" "$out" | grep -q "Restore FAILED" && ! printf "%s" "$out" | grep -q "Restore completed" && [ -z "$(pg_count cut_copy_pg)" ]'
+
+    # A plain dump cut after `AS`: the appended COMMIT; parses as an alias and the sentinel SELECT runs
+    # inside the still-open transaction, where it returns no row.
+    printf 'CREATE TABLE cut_as_pg (v int);\nINSERT INTO cut_as_pg VALUES (1);\nSELECT v FROM cut_as_pg AS' > "$RT/cut-as-pg.sql"
+    PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
+    out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres restoredb "$RT/cut-as-pg.sql" "$PGTOK")"
+    check "restore pgsql: a plain .sql cut so that COMMIT; becomes an alias is a failure, nothing is committed" \
+        'printf "%s" "$out" | grep -q "Restore FAILED" && ! printf "%s" "$out" | grep -q "Restore completed" && [ -z "$(pg_count cut_as_pg)" ]'
 
     # What the client is handed: psql goes through a wrapper (root, test container only) that dumps its
     # environment. A database name that looks like conninfo is one value of one variable, and no variable
