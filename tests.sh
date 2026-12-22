@@ -630,6 +630,14 @@ test_restore() {
     check "restore pgsql: a .gz cut inside a COPY block is a failure, the table and its rows are not committed" \
         'printf "%s" "$out" | grep -q "Restore FAILED" && [ -z "$(pg_count copy_pg)" ]'
 
+    # A plain dump cut inside a COPY block, no \. : psql swallows the trailing COMMIT; as COPY rows and exits 0.
+    # Only the sentinel after the COMMIT tells it apart from a restore.
+    { printf 'CREATE TABLE cut_copy_pg (v text);\nCOPY cut_copy_pg (v) FROM stdin;\n'; seq 1 30000 | awk '{ printf "row-%d-%d\n", $1, $1 * 7919 }'; } > "$RT/cut-copy-pg.sql"
+    PGTOK="$(fresh_token "$base" "$RT/pg.jar" pgsql)"
+    out="$(restore_post "$base" "$RT/pg.jar" pgsql "$PGIP" 5432 postgres restoredb "$RT/cut-copy-pg.sql" "$PGTOK")"
+    check "restore pgsql: a plain .sql cut inside a COPY block is a failure, the table is not committed" \
+        'printf "%s" "$out" | grep -q "Restore FAILED" && ! printf "%s" "$out" | grep -q "Restore completed" && [ -z "$(pg_count cut_copy_pg)" ]'
+
     # What the client is handed: psql goes through a wrapper (root, test container only) that dumps its
     # environment. A database name that looks like conninfo is one value of one variable, and no variable
     # beyond the fixed set (PGSSLKEYLOGFILE, PGSERVICE, PGOPTIONS, ...) exists.
