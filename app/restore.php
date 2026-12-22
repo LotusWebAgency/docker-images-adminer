@@ -15,8 +15,9 @@
  *     cleanly, so an error, or a compressed dump that turns out truncated or
  *     corrupt, rolls everything back (psql ending with the transaction open
  *     makes the server roll it back). A restore only counts as done when psql
- *     also printed a random sentinel after the COMMIT: a dump that ends inside a
- *     COPY block swallows the COMMIT as data and psql still exits 0. One exception: plain pg_dump output that
+ *     also printed a random sentinel after the COMMIT, from outside any open
+ *     transaction: a dump that ends inside a COPY block swallows the COMMIT as
+ *     data and psql still exits 0. One exception: plain pg_dump output that
  *     contains large objects carries its own BEGIN/COMMIT around them, so a later
  *     failure can leave what came before that COMMIT committed. And because it
  *     is one transaction, CREATE INDEX CONCURRENTLY, VACUUM and the like in a
@@ -361,6 +362,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                 // too, and the trailing COMMIT; would be swallowed as COPY data,
                 // so a sentinel SELECT follows it: no sentinel in the output, no
                 // success, whatever the exit code. -At prints it as a bare line.
+                // It returns no row while a transaction that wrote something is
+                // still open, so a COMMIT that a cut-off statement parsed as
+                // something else (`... AS COMMIT;`) does not count either.
                 //
                 // The connection parameters are PG* variables, never a
                 // --dbname argument, which libpq would parse as a connection
@@ -388,7 +392,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                     escapeshellarg('${/^\\\\unrestrict [[:alnum:]]*\\n\\{0,1\\}$/d}'),
                     escapeshellarg('P;D'),
                     escapeshellarg('\\unrestrict ' . $key),
-                    escapeshellarg("SELECT '$sentinel';")
+                    escapeshellarg("SELECT '$sentinel' WHERE pg_current_xact_id_if_assigned() IS NULL;")
                 );
             }
 
