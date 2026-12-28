@@ -94,7 +94,8 @@ PHP's row-by-row loop:
 
 - **mysqldump → zstd** (MySQL) and **pg_dump → zstd** (PostgreSQL) — native
   client piped into `zstd -T0`, an order of magnitude quicker than Adminer's
-  own dump on a large database.
+  own dump on a large database. SQL format, on the export page of one database
+  only; see [Native exports](#native-exports).
 - **gzip (pigz, parallel)** and **Zstandard (zstd CLI, parallel)** — available
   on every driver; Adminer generates the dump, the CLI compressor uses all
   cores instead of PHP's single-threaded zlib.
@@ -109,8 +110,13 @@ failure can leave what came before that `COMMIT` committed; and statements that
 cannot run inside a transaction (`CREATE INDEX CONCURRENTLY`, `VACUUM`) fail the
 restore. MySQL/MariaDB has no such option, since DDL commits implicitly: a
 restore that fails halfway leaves what ran before the failure, so restore into
-an empty database. A truncated or corrupt compressed dump is reported as a
-failure on both. A restore runs under a wall-clock limit counted from the start
+an empty database. Before anything reaches MySQL the file is read once for what
+can be checked: a truncated or corrupt `.gz` / `.zst`, and a mysqldump or
+mariadb-dump file without its `-- Dump completed` line, are refused with nothing
+run; a dump from another tool without that line runs, with a warning that its
+completeness cannot be verified. A PostgreSQL restore that fails after the
+`COMMIT` was sent is reported as unknown, not as rolled back. CockroachDB commits before DDL,
+so a failed restore there can be partial. A restore runs under a wall-clock limit counted from the start
 of the request, upload included: `max_execution_time` (14400 s) minus a
 60 s margin, so the client is killed and the "Restore STOPPED" page is shown
 before nginx and FPM give up. For a bigger restore raise `max_execution_time`
@@ -135,10 +141,29 @@ other client-side commands in a dump are refused. pg_dump's own `\restrict` / `\
 lines are dropped from the stream first. The dump and the password file live in a private
 directory that is removed when the restore ends, fails or is abandoned.
 
-The PostgreSQL client is version 19 in the all-drivers build, which dumps every older
-server too. If `mysqldump` or `pg_dump` fails before it has written 64 KiB, the export
-is an error page (HTTP 500) with the client's message, not an empty `.sql.zst`; a
-failure after that point can only be logged, because the status was already sent.
+### Native exports
+
+They dump what is selected on the export page and nothing more; the table-data and SQL
+command pages offer the other outputs. Tables and data are selected per table. Table style
+`CREATE`, `DROP+CREATE` or none and data style `INSERT` (pg_dump writes `COPY`) or none are
+applied; `TRUNCATE+INSERT` and `INSERT+UPDATE` are refused. The database style is ignored,
+and a whole-server export needs one of the other outputs. `mysqldump` adds `DROP VIEW IF
+EXISTS` before a view also with `CREATE`.
+
+`pg_dump` brings types, functions, sequences and the extensions of a schema only when every
+table and view of it is selected (or whole schemas, on the all-schemas page); a partial
+selection holds just the selected tables. A partitioned table has to be selected together
+with its partitions. Foreign tables export their definition only. The PostgreSQL client is
+version 19 in the all-drivers build, which dumps every older server too.
+
+### A dump that fails
+
+If `mysqldump` or `pg_dump` fails before 64 KiB of compressed output, the export is an error
+page (HTTP 500) with the client's message. After that the download has already started, so
+the stream is left unfinished: `zstd -t` (or `gzip -t`) and Fast Restore reject the file.
+The `gzip` and `Zstandard` outputs do the same when a table cannot be read or the database
+connection is lost; other row errors are written into the dump as comments by Adminer, and
+Adminer's own `gzip` output is not checked at all. A client that goes away stops the dump.
 
 nginx serves HTML, CSS and JS with gzip; the export streams are left alone
 (their content types aren't in the filter's list), so a dump is never
@@ -161,6 +186,32 @@ Everything it sets can be overridden:
 | `PHP_CLI_SERVER_WORKERS` | `cpus`, 4–32 | standalone |
 | `ADMINER_PORT` | `8080` | standalone |
 | `MONGO_AUTH_SOURCE` | — | the MongoDB driver |
+| `ADMINER_QUERY_LOG` | unset (no log) | all |
+| `ADMINER_COOKIE_SECURE` | `1` | all |
+
+The query log is off unless `ADMINER_QUERY_LOG` names a file under `/tmp`. It holds every
+statement run in Adminer as typed, passwords included.
+
+Cookies are `Secure`: browsers keep them over HTTPS and on `localhost`, so a login over plain
+HTTP from another host does not stick. `ADMINER_COOKIE_SECURE=0` drops the flag, and the
+session then crosses the network unencrypted.
+
+Sessions idle for 4 hours expire.
+
+A small `PHP_FPM_MAX_CHILDREN` also bounds the derived start and spare values. The nginx
+flavor exits when nginx or php-fpm dies, so give it a restart policy.
+
+## Behind a proxy
+
+Adminer locks out an address after 30 failed logins. The nginx and standalone flavors take
+the client address from the last `X-Forwarded-For` entry when the request comes from a
+loopback, RFC 1918 or ULA address, so the proxy has to set or append that header. The same
+rule means that with the port published directly, a client on such an address (every client,
+where Docker's userland proxy relays IPv6) can name any address and escape the lockout.
+
+The fpm flavor takes `REMOTE_ADDR` from the web server in front, which has to set it to the
+real client. Port 9000 speaks FastCGI without any authentication and lets whoever reaches it
+run PHP in the container: keep it on a private network and never publish it.
 
 The official `adminer` image's `ADMINER_DEFAULT_SERVER`, `ADMINER_DESIGN` and
 `ADMINER_PLUGINS` are not read here: the server is typed on the login page, the dark-mode
@@ -189,7 +240,9 @@ services:
 
 Uploads of up to 3 GB (restore files) and dump buffers land in `/tmp`, so size the tmpfs
 for the largest file you expect (`size=4g` above; tmpfs counts against memory), or mount a
-volume at `/tmp` instead.
+volume at `/tmp` instead. In the standalone flavor PHP's built-in server also holds each
+upload in memory while receiving it, so a restore needs about the file's size in RAM on top
+of the copy in `/tmp`; use the nginx flavor for large files.
 
 Started as `33:33`, nginx logs one `[warn]` that the `user` directive is ignored (the master is not root); the same goes for the php-fpm pool's `user` and `group` notices. They are harmless.
 
@@ -219,8 +272,11 @@ its time limit is killed), and does not run `\!`,
 `system`, `\e` or the other client commands from a dump, nor take option-looking database names or
 connection strings as options (the tests assert the files the dump or the option would create are
 absent), and leaves no work files behind;
-the native mysqldump / pg_dump exports are valid zstd that restores, and a failing dump is an
-error page. The kit's ELF audit and microarchitecture gate are CI steps of their own, not part of
+the native mysqldump / pg_dump exports are valid zstd that restores, export exactly the
+selection under odd names and every style, and a failing dump is an error page or a file that
+is refused; 150 MB exports match the plain dump byte for byte; restore on PostgreSQL 12 and 19;
+the lockout behind a proxy, the query log switch, and the nginx flavor ending with either of its
+daemons. The kit's ELF audit and microarchitecture gate are CI steps of their own, not part of
 `tests.sh`. `TESTS=smoke` runs the subset CI repeats for arm64 under QEMU: health, the login page
 and extensions, and the read-only run.
 
@@ -238,7 +294,8 @@ base's extensions) and the Trivy, CISA KEV and AGPL license gates, all on the
 subset and the ELF audit under QEMU (the arm64 image is not scanned by Trivy);
 merging to `main` publishes the `linux/amd64` + `linux/arm64` manifests with the version
 tags derived from the built image, SBOM, max-mode provenance and Cosign keyless signing. A
-weekly cron rebuilds to pick up base-image and package updates.
+weekly cron (Wednesday, after the PHP base images) rebuilds to pick up base-image and
+package updates.
 
 ## Migrating from `dementev/adminer`
 

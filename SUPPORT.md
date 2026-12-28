@@ -38,7 +38,7 @@ breaks. They will stop being published once they stop being pulled; move to
 
 ## What "supported" means
 
-`latest` and the flavor tags are rebuilt on every merge and weekly (Monday,
+`latest` and the flavor tags are rebuilt on every merge and weekly (Wednesday,
 ~03:40 UTC), which is what picks up base-image and PHP security updates. Older
 Adminer version tags stay pullable but are frozen — no rebuilds.
 

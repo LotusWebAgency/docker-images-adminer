@@ -35,8 +35,8 @@ Graviton4, Axion, Cobalt 100, Grace), not Graviton2/3, Ampere or Apple silicon.
 If you are unsure, use the tags without the suffix.
 
 SBOM, max-mode build provenance and a Cosign keyless signature on every
-published digest. Every merge to `main` publishes, plus a weekly rebuild for
-package updates.
+published digest. Every merge to `main` publishes, plus a rebuild every
+Wednesday for package updates.
 
 > Adminer is a database client with a login form. Bind it to loopback or put it
 > behind the authentication you already have — a VPN, a proxy with SSO, an IP
@@ -72,7 +72,8 @@ services:
 ```
 
 Uploads of up to 3 GB (restore files) and dump buffers land in `/tmp`: size the tmpfs for
-the largest file you expect (tmpfs counts against memory), or mount a volume there.
+the largest file you expect (tmpfs counts against memory), or mount a volume there. The
+standalone flavor also holds each upload in RAM while receiving it.
 
 ## Databases
 
@@ -115,7 +116,11 @@ PHP's row-by-row loop:
 
 - **mysqldump → zstd** and **pg_dump → zstd** — the native client piped
   straight into `zstd -T0`. An order of magnitude quicker than Adminer's own
-  dump on a large database. Each one only appears on its own driver.
+  dump on a large database. Each one appears on the export page of one database
+  of its own driver, writes SQL, and exports exactly the selected tables with
+  table style `CREATE`, `DROP+CREATE` or none and data style `INSERT` or none
+  (other styles are refused). `pg_dump` brings types, functions and extensions
+  only when every table of the schema is selected.
 - **gzip (pigz)** and **Zstandard (zstd CLI)**, on every driver — Adminer
   generates the dump, the CLI compressor uses all cores instead of PHP's
   single-threaded zlib.
@@ -123,7 +128,9 @@ PHP's row-by-row loop:
 **Fast Restore** in the sidebar takes an uploaded `.sql`, `.sql.gz` or
 `.sql.zst` and pipes it into `mysql` or `psql`. The PostgreSQL side runs in a
 single transaction with `ON_ERROR_STOP`, so a bad dump (or a truncated `.gz` or
-`.zst`) rolls back instead of leaving half a database behind. Plain `pg_dump`
+`.zst`) rolls back instead of leaving half a database behind; a failure after
+the `COMMIT` was sent is reported as unknown. A mysqldump file without its
+`-- Dump completed` line is refused. Plain `pg_dump`
 output with large objects carries its own `BEGIN;` / `COMMIT;`, so a later
 failure can leave what came before it committed, and `CREATE INDEX CONCURRENTLY`
 or `VACUUM` in a dump fail inside the transaction. MySQL has no such option
@@ -141,8 +148,9 @@ and variables that can't be read as other options, and runs them sandboxed
 and the other client-side commands in a dump are refused.
 
 The PostgreSQL client is version 19 in the all-drivers build: it dumps every
-older server too. If `mysqldump` or `pg_dump` fails before 64 KiB of output,
-the export is an error page, not an empty file.
+older server too. A dump that fails before 64 KiB of compressed output is an
+error page; later the file is left unfinished, so `zstd -t` / `gzip -t` and
+Fast Restore reject it (Adminer's own `gzip` output is not checked).
 
 ## Tuning
 
@@ -161,6 +169,18 @@ worker pools from it. Everything it picks can be overridden:
 | `PHP_CLI_SERVER_WORKERS` | `cpus`, clamped 4–32 | standalone |
 | `ADMINER_PORT` | `8080` | standalone |
 | `MONGO_AUTH_SOURCE` | — | the MongoDB driver |
+| `ADMINER_QUERY_LOG` | unset (no log) | all |
+| `ADMINER_COOKIE_SECURE` | `1` | all |
+
+The query log is off unless `ADMINER_QUERY_LOG` names a file under `/tmp`; it
+holds statements as typed, passwords included. Cookies are `Secure`, so a login
+over plain HTTP from a host other than `localhost` needs
+`ADMINER_COOKIE_SECURE=0` (which sends the session unencrypted).
+
+Behind a proxy on a private address, the nginx and standalone flavors count the
+last `X-Forwarded-For` entry as the client for the login lockout; with the port
+published directly such a client can forge it. The fpm flavor's port 9000 runs
+PHP for anyone who reaches it: never publish it.
 
 The official `adminer` image's `ADMINER_DEFAULT_SERVER`, `ADMINER_DESIGN` and
 `ADMINER_PLUGINS` are not read: the server is typed on the login page, the

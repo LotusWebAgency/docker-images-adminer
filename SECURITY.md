@@ -67,8 +67,17 @@ credentials. The clients are sandboxed (no shell, no local files, restricted `ps
 thing is not blocked: a `mysql` dump can contain `connect`, which reconnects the session to
 another host with the same user and password. Blocking it would need a filter that parses the
 stream, and a parser the dump can outwit is worse than none, so restore only dumps you trust,
-and give the account used for a restore the least privilege it needs. `/app` is owned by root
+and give the account used for a restore the least privilege it needs. A dump is checked for
+truncation where its format allows it (`.gz` / `.zst` streams, mysqldump's completion line);
+that is no check of what it does. `/app` is owned by root
 and read-only to the web user, so a bug in a page cannot rewrite the code.
+
+## Exposure
+
+The login lockout trusts `X-Forwarded-For` from loopback, RFC 1918 and ULA peers (nginx and
+standalone flavors), so publish the port behind a proxy, not directly. The fpm flavor's port
+9000 is unauthenticated FastCGI and must stay on a private network. `ADMINER_QUERY_LOG`,
+off by default, records statements with any passwords in them.
 
 ## Scope
 
