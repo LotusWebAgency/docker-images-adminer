@@ -1,7 +1,8 @@
 <?php
 
 /** Log all SQL queries except dump recovery (file imports)
- * Logs to file specified by ADMINER_QUERY_LOG env var, defaults to /tmp/adminer-queries.log
+ * Off by default. ADMINER_QUERY_LOG names the file (under /tmp) and switches it on; the log holds
+ * every statement as typed, passwords included.
  * @link https://www.adminer.org/plugins/#use
  * @author Vasilii Dementev
  * @license https://www.apache.org/licenses/LICENSE-2.0 Apache License, Version 2.0
@@ -13,11 +14,14 @@ class AdminerQueryLog extends Adminer\Plugin
 
 	function __construct($logFile = null)
 	{
-		$this->logFile = $logFile ?? getenv('ADMINER_QUERY_LOG') ?: '/tmp/adminer-queries.log';
+		$this->logFile = $logFile ?? (string)getenv('ADMINER_QUERY_LOG');
 	}
 
 	private function log($query, $time = '', $failed = false)
 	{
+		if ($this->logFile === '') {
+			return;
+		}
 		$entry = date('Y-m-d H:i:s')
 			. ' [' . Adminer\SERVER . ']'
 			. ' [' . ($_GET['db'] ?? '-') . ']'

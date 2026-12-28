@@ -26,6 +26,8 @@
  * @license https://www.apache.org/licenses/LICENSE-2.0 Apache License, Version 2.0
  * @license https://www.gnu.org/licenses/gpl-2.0.html GNU General Public License, version 2 (one or other)
  */
+require_once __DIR__ . '/dump-pipeline.php';
+
 class AdminerDumpZstd extends Adminer\Plugin
 {
     /** zstd streaming context, alive from dumpHeaders() until PHP_OUTPUT_HANDLER_FINAL */
@@ -106,7 +108,7 @@ class AdminerDumpZstd extends Adminer\Plugin
     function compressChunk($string, $state)
     {
         if ($this->ctx === null) {
-            return $string;
+            return '';
         }
 
         // `end=false` keeps the frame open; on FINAL we issue a separate
@@ -116,7 +118,9 @@ class AdminerDumpZstd extends Adminer\Plugin
         $out = ($string === '') ? '' : zstd_compress_add($this->ctx, $string, false);
 
         if ($state & PHP_OUTPUT_HANDLER_FINAL) {
-            $out .= zstd_compress_add($this->ctx, '', true);
+            // A dump that did not finish keeps the frame open, with the start of another one that
+            // never ends behind it: see dump-pipeline.php.
+            $out .= AdminerDumpGuard::failed() ? "\x28\xb5\x2f\xfd" : zstd_compress_add($this->ctx, '', true);
             $this->ctx = null;
         }
 

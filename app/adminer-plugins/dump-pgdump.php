@@ -2,251 +2,286 @@
 
 /** Native pg_dump → zstd export (bypasses Adminer's PHP iteration)
  *
- * The PostgreSQL counterpart of `dump-mysqldump.php`: streams
- * `pg_dump … | zstd -T0` straight to the client instead of letting Adminer
- * walk the result set row by row in PHP. pg_dump is compiled C using the
- * COPY protocol, and `zstd -T0` compresses on every core, so the whole
- * pipeline stays out of PHP and finishes in a fraction of the time.
+ * The PostgreSQL counterpart of `dump-mysqldump.php`: streams `pg_dump … | zstd -T0` to the client
+ * instead of letting Adminer walk every row in PHP. Works for anything that speaks the PostgreSQL
+ * wire protocol and answers pg_dump's catalog queries (CockroachDB with the usual caveats).
  *
- * Works for anything that speaks the PostgreSQL wire protocol and answers
- * pg_dump's catalog queries — PostgreSQL itself, and CockroachDB with the
- * usual caveats about unsupported catalog bits.
+ * Connection parameters go into PG* variables, never into argv: the password stays out of
+ * `/proc/<pid>/cmdline`, and PGDATABASE is taken literally, where a database argument containing
+ * `=` would be parsed as a connection string.
  *
- * Credentials handling:
- *   - The password goes into the child's environment as PGPASSWORD, never
- *     into argv, so `/proc/<pid>/cmdline` doesn't leak it. proc_open() gets
- *     an explicit env array (php-fpm runs with clear_env = yes, so there is
- *     nothing else in there to inherit anyway).
+ * Selection: with every table of the schema selected the schema is dumped (`--schema`), so types,
+ * functions, sequences and the extensions installed in it come along. A partial selection dumps
+ * the selected tables only (`--table`, exact quoted names). tables[] selects structure and data[]
+ * rows. On the all-schemas page the selected schemas are dumped.
  *
- * Limitations:
- *   - PostgreSQL driver only.
- *   - Only the currently-selected database, and the current schema when one
- *     is selected.
- *   - `--no-owner --no-privileges`, matching what Adminer's own dump emits:
- *     the output restores as whatever role runs it.
- *   - Parallel dump (`pg_dump -j`) needs the directory format, which can't be
- *     streamed to a browser — the parallelism here is in the compressor.
+ * Limitations: one database, table styles none / CREATE / DROP+CREATE, data styles none / INSERT
+ * (pg_dump writes COPY); the database and schema styles are ignored; foreign tables export their
+ * definition only; `--no-owner --no-privileges`, like Adminer's own dump.
  *
  * @author Vasilii Dementev
  * @license https://www.apache.org/licenses/LICENSE-2.0
  */
+
+require_once __DIR__ . '/dump-pipeline.php';
+
 class AdminerDumpPgdumpZstd extends Adminer\Plugin
 {
-    /** Offer the mode only on a PostgreSQL connection with both binaries
-     *  present. */
     function dumpOutput()
     {
-        if (!function_exists('proc_open')) {
-            return array();
-        }
-        if (!is_executable('/usr/bin/pg_dump') || !is_executable('/usr/bin/zstd')) {
-            return array();
-        }
-        if (!defined('Adminer\\DRIVER') || \Adminer\DRIVER !== 'pgsql') {
+        if (!NativeDump::offered('pgsql') || !is_executable('/usr/bin/pg_dump')) {
             return array();
         }
         return array('pgzst' => 'pg_dump → zstd (fastest, native)');
     }
 
-    /** Build the pg_dump|zstd pipeline, stream its stdout to the client,
-     *  then exit before Adminer's PHP dump path runs. */
     function dumpHeaders($identifier, $multi_table = false)
     {
         if (($_POST['output'] ?? '') !== 'pgzst') {
             return null;
         }
+        list($server, $user, $password) = NativeDump::connection('pgsql', 'pg_dump → zstd');
 
-        // ---- Resolve database + credentials ------------------------------
-        $db = defined('Adminer\\DB') ? \Adminer\DB : '';
-        if ($db === '') {
-            // pg_dump needs a concrete database. Fall back to default flow.
-            return null;
-        }
-
-        $creds = \Adminer\adminer()->credentials();
-        if (!is_array($creds) || count($creds) < 3) {
-            return null;
-        }
-        list($server, $user, $password) = $creds;
-
-        if (strpos($server, ':') !== false) {
-            list($host, $port) = explode(':', $server, 2);
-        } else {
-            $host = $server;
-            $port = '5432';
-        }
-        if ($host === '') {
-            $host = 'localhost';
-        }
-
-        // ---- Tables / schema ---------------------------------------------
-        // Adminer collects checked tables in both tables[] and data[]. Names
-        // are restricted to plain identifiers: pg_dump treats -t as a pattern,
-        // where dots separate schema from table and `*?` are wildcards.
-        $tables = array_unique(array_merge(
-            (array)($_POST['tables'] ?? array()),
-            (array)($_POST['data'] ?? array())
-        ));
-        $plainIdentifier = function ($name) {
-            return is_string($name) && preg_match('~^[A-Za-z0-9_$]+$~', $name);
-        };
-        $tables = array_filter($tables, $plainIdentifier);
-
-        // Adminer keeps the selected schema in ?ns= — dump just that one, the
-        // same slice the user is looking at.
-        $schema = (string)($_GET['ns'] ?? '');
-        if ($schema !== '' && !$plainIdentifier($schema)) {
-            $schema = '';
-        }
-
-        // ---- pg_dump flags -----------------------------------------------
-        $flags = array(
-            '--host=' . escapeshellarg($host),
-            '--port=' . escapeshellarg($port),
-            '--username=' . escapeshellarg($user),
-            '--no-password',                    // never prompt; PGPASSWORD or bust
-            '--format=plain',                   // streamable SQL text
-            '--no-owner',                       // restorable as any role
-            '--no-privileges',                  // ditto for GRANTs
-            '--quote-all-identifiers',          // survives reserved-word column names
-        );
-        if (($_POST['table_style'] ?? '') === 'DROP+CREATE') {
-            $flags[] = '--clean';
-            $flags[] = '--if-exists';
-        }
-        // Structure-only: user unchecked all data[] entries.
-        if (empty($_POST['data']) && !empty($_POST['tables'])) {
-            $flags[] = '--schema-only';
-        }
-        // Data-only: user unchecked all tables[] entries, kept data[].
-        if (!empty($_POST['data']) && empty($_POST['tables'])) {
-            $flags[] = '--data-only';
-        }
-        if ($schema !== '') {
-            $flags[] = '--schema=' . escapeshellarg($schema);
-        }
-        foreach ($tables as $t) {
-            $flags[] = '--table=' . escapeshellarg(($schema !== '' ? $schema . '.' : '') . $t);
-        }
-
-        $cmd = 'set -o pipefail; /usr/bin/pg_dump ' . implode(' ', $flags) . ' ' . escapeshellarg($db)
-             . ' </dev/null | /usr/bin/zstd -c -3 -T0 --no-progress';
-
-        // ---- Output headers ----------------------------------------------
-        $base = \Adminer\adminer()->dumpFilename($identifier);
-        $filename = $base . '.sql.zst';
-
-        // Adminer hasn't started an OB at this point (its `if (!ob_get_level())
-        // ob_start(...)` runs AFTER dumpHeaders returns). We exit before that,
-        // so we can safely echo directly to the FastCGI sink.
-        session_write_close();
-
-        // The headers, and with them the 200 status, go out with the first 64 KiB of the dump or
-        // at the end of a shorter one. A failure to connect, log in or dump this server version
-        // happens before any output; once the status is sent it can no longer become an error.
-        // (A failure after the first 64 KiB is only logged.)
-        $held = '';
-        $sent = false;
-        $sendHeaders = function () use ($filename) {
-            header('Content-Type: application/zstd');
-            header('Content-Disposition: attachment; filename="' . addslashes($filename) . '"');
-        };
-        $send = function ($chunk) use (&$held, &$sent, $sendHeaders) {
-            if (!$sent) {
-                $held .= $chunk;
-                if (strlen($held) < 65536) {
-                    return;
-                }
-                $sendHeaders();
-                $sent = true;
-                $chunk = $held;
-                $held = '';
-            }
-            echo $chunk;
-            flush();
-        };
-
-        // ---- Spawn pipeline & stream -------------------------------------
-        $descriptors = array(
-            0 => array('pipe', 'r'),   // empty stdin (closed immediately)
-            1 => array('pipe', 'w'),   // zstd stdout → us
-            2 => array('pipe', 'w'),   // shell stderr (drained continuously)
-        );
         $env = array(
-            'PGPASSWORD' => (string)$password,
+            'PGHOST' => $server['host'] !== '' ? $server['host'] : ($server['socket'] ?: 'localhost'),
+            'PGUSER' => $user,
+            'PGPASSWORD' => $password,
+            'PGDATABASE' => \Adminer\DB,
             'PGCONNECT_TIMEOUT' => '30',
             'PATH' => '/usr/local/bin:/usr/bin:/bin',
             'LANG' => 'C.UTF-8',
         );
-        $proc = proc_open($cmd, $descriptors, $pipes, null, $env);
-        if (!is_resource($proc)) {
-            return null; // couldn't spawn — fall back to Adminer's default flow
+        if ($server['port'] !== '') {
+            $env['PGPORT'] = $server['port'];
         }
-        fclose($pipes[0]);
-        stream_set_blocking($pipes[1], false);
-        stream_set_blocking($pipes[2], false);
+        $client = array(
+            '/usr/bin/pg_dump',
+            '--no-password',
+            '--format=plain',
+            '--no-owner',
+            '--no-privileges',
+            '--quote-all-identifiers',
+            '--strict-names',                   // a selected name that matches nothing is an error
+        );
 
-        $stderrBuf = '';
-        while (true) {
-            $r = array($pipes[1], $pipes[2]);
-            $w = null;
-            $x = null;
-            $ready = @stream_select($r, $w, $x, 5);
-            if ($ready === false) {
-                // Interrupted (signal) — retry. Avoid spinning forever:
-                $status = proc_get_status($proc);
-                if (!$status['running']) break;
+        $schema = (string)($_GET['ns'] ?? '');
+        if ($schema === '') {
+            list($passes, $schemas) = $this->wholeSchemas($client);
+        } else {
+            list($passes, $schemas) = $this->oneSchema($client, $schema);
+        }
+        $prefix = $suffix = '';
+        $filter = $schemas ? self::schemaFilter($schemas) : null;
+        if (count($passes) > 1) {
+            // Each run wraps its output in \restrict / \unrestrict. One file gets one pair, which
+            // is also what Fast Restore expects: give every run the same key and move the pair out.
+            $key = bin2hex(random_bytes(16));
+            foreach ($passes as &$pass) {
+                $pass[] = '--restrict-key=' . $key;
+            }
+            unset($pass);
+            $prefix = "\\restrict $key\n";
+            $suffix = "\\unrestrict $key\n";
+            $filter = self::dropLines(array($prefix, $suffix));
+        }
+        NativeDump::stream('pg_dump', $passes, $env, $identifier, $prefix, $suffix, $filter);
+    }
+
+    /** The tables selected in the current schema. @return array{0: list<list<string>>, 1: string[]} */
+    private function oneSchema(array $client, string $schema): array
+    {
+        list($tableStyle, $structure, $rows, $all, $withRows) = NativeDump::selection(\Adminer\tables_list());
+        $this->checkPartitions(array($schema), $rows, $all);
+
+        $clean = $tableStyle === 'DROP+CREATE' ? array('--clean', '--if-exists') : array();
+        $qualified = static function (string $option, array $names) use ($schema) {
+            $flags = array();
+            foreach ($names as $name) {
+                $flags[] = $option . '=' . self::pattern($schema) . '.' . self::pattern($name);
+            }
+            return $flags;
+        };
+        $structureRows = array_intersect($structure, $withRows);
+
+        if ($structure && count($structure) === count($all)) {
+            $flags = array_merge($clean, array('--schema=' . self::pattern($schema)), $this->extensions(array($schema)),
+                $rows ? $qualified('--exclude-table-data', array_diff($withRows, $rows)) : array('--schema-only'));
+            return array(array(array_merge($client, $flags)), array($schema));
+        }
+        if (!$structure) {
+            $flags = count($rows) === count($withRows) ? array('--schema=' . self::pattern($schema)) : $qualified('--table', $rows);
+            return array(array(array_merge($client, array('--data-only'), $flags)), array());
+        }
+        $tables = $qualified('--table', $structure);
+        $withoutRows = $qualified('--exclude-table-data', array_diff($structureRows, $rows));
+        $rowsOnly = array_values(array_diff($rows, $structure));
+        if (!$rowsOnly) {
+            $flags = array_merge($clean, $tables, $rows ? $withoutRows : array('--schema-only'));
+            return array(array(array_merge($client, $flags)), array());
+        }
+        // Tables without their structure load between the CREATEs and the constraints.
+        return array(array(
+            array_merge($client, $clean, array('--section=pre-data', '--section=data'), $tables, $withoutRows),
+            array_merge($client, array('--data-only'), $qualified('--table', $rowsOnly)),
+            array_merge($client, array('--section=post-data'), $tables),
+        ), array());
+    }
+
+    /** The all-schemas page: the selected schemas with every table. */
+    private function wholeSchemas(array $client): array
+    {
+        if (isset($_POST['tables']) || isset($_POST['data'])) {
+            NativeDump::refuse('Tables cannot be selected while every schema is shown. Nothing was exported.');
+        }
+        $known = array();
+        foreach (\Adminer\adminer()->schemas() as $name) {
+            if (!\Adminer\information_schema(\Adminer\DB, $name)) {
+                $known[] = (string)$name;
+            }
+        }
+        $schemas = NativeDump::posted('schemas', $known);
+        $tableStyle = NativeDump::tableStyle();
+        $dataStyle = NativeDump::dataStyle();
+        if (!$schemas || ($tableStyle === '' && $dataStyle === '')) {
+            NativeDump::refuse('Nothing to export: select at least one schema together with a table or data style.');
+        }
+        if ($dataStyle !== '') {
+            $this->checkPartitions($schemas, null, null);
+        }
+        $flags = array();
+        foreach ($schemas as $name) {
+            $flags[] = '--schema=' . self::pattern($name);
+        }
+        if ($tableStyle === '') {
+            $flags[] = '--data-only';
+        } else {
+            $flags = array_merge($flags, $this->extensions($schemas),
+                $tableStyle === 'DROP+CREATE' ? array('--clean', '--if-exists') : array(),
+                $dataStyle === '' ? array('--schema-only') : array());
+        }
+        return array(array(array_merge($client, $flags)), $tableStyle === '' ? array() : $schemas);
+    }
+
+    /** A partitioned table holds no rows of its own: refuse what would silently leave some out.
+     *
+     * @param string[]|null $rows   the tables selected for data, null = all of the schemas
+     * @param string[]|null $listed the tables the user sees in the schema
+     */
+    private function checkPartitions(array $schemas, ?array $rows, ?array $listed): void
+    {
+        $in = implode(', ', array_map('Adminer\\q', $schemas));
+        $result = \Adminer\connection()->query("WITH RECURSIVE tree(root, relid) AS (
+            SELECT c.oid, c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind = 'p' AND n.nspname IN ($in)
+            UNION ALL SELECT t.root, i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent = t.relid)
+            SELECT r.relname AS parent, n.nspname AS schema, c.relname AS leaf, c.relkind AS kind
+            FROM tree t JOIN pg_catalog.pg_class r ON r.oid = t.root JOIN pg_catalog.pg_class c ON c.oid = t.relid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind <> 'p'");
+        if (!$result) {
+            NativeDump::refuse('pg_dump failed: cannot read the partition tree: ' . \Adminer\connection()->error, 500);
+        }
+        $selectedLeaf = array();
+        $parents = array();
+        while ($row = $result->fetch_assoc()) {
+            $parent = $row['parent'];
+            if ($rows !== null && !in_array($parent, $rows, true)) {
                 continue;
             }
-            if ($ready === 0) {
-                // 5s with nothing — check if the child is still alive.
-                $status = proc_get_status($proc);
-                if (!$status['running']) break;
-                continue;
+            if ($row['kind'] === 'f' || !in_array($row['schema'], $schemas, true)
+                || ($listed !== null && !in_array($row['leaf'], $listed, true))
+            ) {
+                NativeDump::refuse("$parent has a partition ({$row['schema']}.{$row['leaf']}) whose rows this export would leave out: choose another output. Nothing was exported.");
             }
-            foreach ($r as $pipe) {
-                $chunk = fread($pipe, 65536);
-                if ($chunk === '' || $chunk === false) continue;
-                if ($pipe === $pipes[1]) {
-                    $send($chunk);
-                } else {
-                    $stderrBuf .= $chunk;
+            $parents[$parent] = true;
+            if ($rows !== null && in_array($row['leaf'], $rows, true)) {
+                $selectedLeaf[$parent] = true;
+            }
+        }
+        foreach ($rows === null ? array() : array_keys($parents) as $parent) {
+            if (!isset($selectedLeaf[$parent])) {
+                NativeDump::refuse("$parent is partitioned and none of its partitions is selected for data: select them, or choose another output. Nothing was exported.");
+            }
+        }
+    }
+
+    /** --extension for every extension installed in one of $schemas. */
+    private function extensions(array $schemas): array
+    {
+        $in = implode(', ', array_map('Adminer\\q', $schemas));
+        $result = \Adminer\connection()->query("SELECT e.extname FROM pg_catalog.pg_extension e
+            JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE n.nspname IN ($in) AND e.extname <> 'plpgsql'");
+        if (!$result) {
+            NativeDump::refuse('pg_dump failed: cannot list the extensions: ' . \Adminer\connection()->error, 500);
+        }
+        $flags = array();
+        while ($row = $result->fetch_row()) {
+            $flags[] = '--extension=' . self::pattern($row[0]);
+        }
+        return $flags;
+    }
+
+    /** Remove these exact lines (they carry a random key, so no row is one of them). */
+    private static function dropLines(array $lines): Closure
+    {
+        $buffer = '';
+        return static function (string $chunk, bool $end) use (&$buffer, $lines): string {
+            $buffer .= $chunk;
+            $cut = $end ? strlen($buffer) : strrpos($buffer, "\n");
+            if ($cut === false) {
+                return '';
+            }
+            $cut += $end ? 0 : 1;
+            $out = str_replace($lines, '', substr($buffer, 0, $cut));
+            $buffer = (string)substr($buffer, $cut);
+            return $out;
+        };
+    }
+
+    /** A pg_dump pattern that matches exactly this name. */
+    private static function pattern(string $name): string
+    {
+        return '"' . str_replace('"', '""', $name) . '"';
+    }
+
+    /** With --schema, pg_dump writes CREATE (and DROP) SCHEMA, which makes the file fail on any
+     *  database that has the schema, public above all. Take the DROP out and make the CREATE
+     *  conditional (public: remove it). Only the lines before the first object of another type are
+     *  touched, so no row data is. */
+    private static function schemaFilter(array $schemas): Closure
+    {
+        $replace = array("COMMENT ON SCHEMA \"public\" IS 'standard public schema';" => '');
+        foreach ($schemas as $schema) {
+            $quoted = self::pattern($schema);
+            $replace["DROP SCHEMA IF EXISTS $quoted;"] = '';
+            $replace["CREATE SCHEMA $quoted;"] = $schema === 'public' ? '' : "CREATE SCHEMA IF NOT EXISTS $quoted;";
+        }
+        $buffer = '';
+        $done = false;
+        return static function (string $chunk, bool $end) use (&$buffer, &$done, $replace): string {
+            if ($done) {
+                return $chunk;
+            }
+            $buffer .= $chunk;
+            $out = '';
+            $offset = 0;
+            while (($newline = strpos($buffer, "\n", $offset)) !== false) {
+                $line = substr($buffer, $offset, $newline - $offset);
+                if (str_starts_with($line, '-- Name: ') && !str_contains($line, '; Type: SCHEMA;')
+                    && !str_starts_with($line, '-- Name: SCHEMA ')
+                ) {
+                    $done = true;
+                    break;
                 }
+                $out .= ($replace[$line] ?? $line) . "\n";
+                $offset = $newline + 1;
             }
-            $status = proc_get_status($proc);
-            if (!$status['running'] && feof($pipes[1])) {
-                break;
+            $buffer = (string)substr($buffer, $offset);
+            if ($done || $end) {
+                $out .= $buffer;
+                $buffer = '';
             }
-        }
-
-        // Drain any final bytes after child exit.
-        stream_set_blocking($pipes[1], true);
-        while (!feof($pipes[1])) {
-            $chunk = fread($pipes[1], 65536);
-            if ($chunk === '' || $chunk === false) break;
-            $send($chunk);
-        }
-        $stderrBuf .= stream_get_contents($pipes[2]) ?: '';
-        fclose($pipes[1]);
-        fclose($pipes[2]);
-        $rc = proc_close($proc);
-
-        if ($rc !== 0 || $stderrBuf !== '') {
-            error_log('[pg_dump→zstd] exit=' . $rc . ' stderr=' . trim(substr($stderrBuf, 0, 500)));
-        }
-
-        if (!$sent) {
-            if ($rc === 0) {
-                $sendHeaders();
-                echo $held;
-            } else {
-                http_response_code(500);
-                header('Content-Type: text/plain; charset=utf-8');
-                echo "pg_dump failed (exit code $rc).\n\n" . trim(substr($stderrBuf, 0, 2000)) . "\n";
-            }
-        }
-
-        exit; // hard stop: don't let Adminer's row-iteration flow run.
+            return $out;
+        };
     }
 
     protected $translations = array(

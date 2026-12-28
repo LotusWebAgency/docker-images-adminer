@@ -318,6 +318,10 @@ JS;
 			return true;
 		}
 
+		function quoteStart() {
+			return "`|" . parent::quoteStart();
+		}
+
 		function supportsAlterIndex(array $table_status) {
 			return false; // indexes are listed for information only, altering them requires ClickHouse specific syntax
 		}

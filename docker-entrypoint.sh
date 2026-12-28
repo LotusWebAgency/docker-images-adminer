@@ -50,9 +50,11 @@ CPUS=$(cpu_count)
 # ceiling keeps memory_limit * children from running the container out of RAM.
 : "${PHP_FPM_PM:=dynamic}"
 : "${PHP_FPM_MAX_CHILDREN:=$(clamp $((CPUS * 4)) 8 64)}"
-: "${PHP_FPM_START_SERVERS:=$(clamp $((PHP_FPM_MAX_CHILDREN / 4)) 2 16)}"
+# FPM refuses to start unless min spare <= start <= max spare <= max children, so the derived
+# values stay inside what is already set.
 : "${PHP_FPM_MIN_SPARE_SERVERS:=$(clamp $((PHP_FPM_MAX_CHILDREN / 8)) 1 8)}"
-: "${PHP_FPM_MAX_SPARE_SERVERS:=$(clamp $((PHP_FPM_MAX_CHILDREN / 2)) 2 32)}"
+: "${PHP_FPM_MAX_SPARE_SERVERS:=$(clamp "$(clamp $((PHP_FPM_MAX_CHILDREN / 2)) 2 32)" "$PHP_FPM_MIN_SPARE_SERVERS" "$PHP_FPM_MAX_CHILDREN")}"
+: "${PHP_FPM_START_SERVERS:=$(clamp "$(clamp $((PHP_FPM_MAX_CHILDREN / 4)) 2 16)" "$PHP_FPM_MIN_SPARE_SERVERS" "$PHP_FPM_MAX_SPARE_SERVERS")}"
 : "${PHP_FPM_MAX_REQUESTS:=1000}"
 : "${PHP_FPM_PROCESS_IDLE_TIMEOUT:=30s}"
 
@@ -75,7 +77,33 @@ case "${1:-nginx}" in
         # empty (a tmpfs) when the root filesystem is read-only.
         mkdir -p /tmp/nginx
         php-fpm -F &
-        exec nginx -g 'daemon off;'
+        fpm=$!
+        nginx -g 'daemon off;' &
+        web=$!
+        # The container lives as long as both do. A stop signal goes to nginx, which needs
+        # php-fpm until it is done; php-fpm follows.
+        stopping=""
+        trap 'stopping=1; kill -s TERM "$web" 2>/dev/null || :' TERM
+        trap 'stopping=1; kill -s QUIT "$web" 2>/dev/null || :' QUIT
+        trap 'stopping=1; kill -s INT "$web" 2>/dev/null || :' INT
+        # Polled, not `wait -n`: busybox's returns only for a job that ends with status 0, so a
+        # master that crashes or is killed would go unnoticed. Waiting for the sleep reaps it.
+        while kill -0 "$web" 2>/dev/null && kill -0 "$fpm" 2>/dev/null; do
+            sleep 1 || :
+        done
+        if ! kill -0 "$web" 2>/dev/null; then
+            kill -s TERM "$fpm" 2>/dev/null || :
+            status=0
+            wait "$web" || status=$?
+            wait "$fpm" || :
+        else
+            status=1
+            [ -n "$stopping" ] || echo "docker-entrypoint: php-fpm exited, stopping nginx" >&2
+            kill -s TERM "$web" 2>/dev/null || :
+            wait "$web" || :
+        fi
+        [ -z "$stopping" ] || status=0
+        exit "$status"
         ;;
     fpm)
         exec php-fpm -F

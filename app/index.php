@@ -71,6 +71,7 @@ function adminer_object()
         \AdminerDumpPigz::class,          // parallel gzip via pigz CLI (all cores)
         \AdminerDumpPzst::class,          // parallel zstd via zstd CLI -T0 (all cores)
         \AdminerDumpZstd::class,          // single-core in-process Zstandard
+        \AdminerDumpGuard::class,         // spoils an export that is not whole
         \AdminerFastRestoreLink::class,   // sidebar link to /adminer/restore.php
         \AdminerDumpDate::class,          // timestamp in dump filename
         \AdminerVersionNoverify::class,   // disable "new version available" check
@@ -94,6 +95,21 @@ function adminer_object()
     $instance->drivers = $loadedDrivers;
     $instance->driverFiles = $driverFiles;
     return $instance;
+}
+
+// Standalone only (nginx does this itself, and in front of fpm it is the web server's job): behind
+// a proxy on a private address the login lockout counts the client the proxy saw, the last
+// X-Forwarded-For entry, not the proxy.
+if (PHP_SAPI === 'cli-server' && isset($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+    $peer = (string)preg_replace('~^::ffff:~i', '', (string)($_SERVER['REMOTE_ADDR'] ?? ''));
+    $forwarded = explode(',', (string)$_SERVER['HTTP_X_FORWARDED_FOR']);
+    $client = trim((string)end($forwarded));
+    // The ranges the nginx flavor trusts: loopback, RFC 1918 and ULA.
+    if (preg_match('~^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|fd[0-9a-f]{2}:)~i', $peer)
+        && filter_var($client, FILTER_VALIDATE_IP)
+    ) {
+        $_SERVER['REMOTE_ADDR'] = $client;
+    }
 }
 
 require __DIR__ . '/adminer.php';

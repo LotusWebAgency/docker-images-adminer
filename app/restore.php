@@ -6,8 +6,8 @@
  * Receives an uploaded SQL dump (.sql, .sql.gz, or .sql.zst), then shells out
  * to the native CLI:
  *
- *   MySQL/MariaDB   decompressor | mysql --defaults-extra-file=…
- *   PostgreSQL      { BEGIN; decompressor; COMMIT; SELECT <sentinel>; } | psql -v ON_ERROR_STOP=1 -f -
+ *   MySQL/MariaDB   checks, then decompressor | mysql --defaults-extra-file=…
+ *   PostgreSQL      { BEGIN; decompressor; COMMIT; check; } | psql -v ON_ERROR_STOP=1 -f -
  *
  * Failure semantics:
  *   - PostgreSQL restores run in one transaction: the stream is `BEGIN;`, the
@@ -17,14 +17,19 @@
  *     makes the server roll it back). A restore only counts as done when psql
  *     also printed a random sentinel after the COMMIT, from outside any open
  *     transaction: a dump that ends inside a COPY block swallows the COMMIT as
- *     data and psql still exits 0. One exception: plain pg_dump output that
+ *     data and psql still exits 0. A second marker goes out just before the
+ *     COMMIT: with it and without the sentinel the outcome is unknown, and the
+ *     page says so. One exception: plain pg_dump output that
  *     contains large objects carries its own BEGIN/COMMIT around them, so a later
  *     failure can leave what came before that COMMIT committed. And because it
  *     is one transaction, CREATE INDEX CONCURRENTLY, VACUUM and the like in a
  *     dump fail.
  *   - MySQL/MariaDB has no such option: DDL commits implicitly, so a restore that
  *     fails halfway leaves the statements before the failure applied. Restore into
- *     an empty database, or one you can drop.
+ *     an empty database, or one you can drop. What can be checked beforehand is:
+ *     a truncated or corrupt .gz/.zst, and a mysqldump file without its
+ *     "-- Dump completed" line, are refused before anything reaches the server
+ *     (the compressed file is decompressed once more for this).
  *   - The pipeline runs with `pipefail`, so a truncated or corrupt .gz/.zst is
  *     reported as a failure even when the client itself saw a clean end of input.
  *   - Everything runs in its own process group under a wall-clock limit counted
@@ -227,9 +232,24 @@ $engineName  = ($engine === 'pgsql' ? 'PostgreSQL' : 'MySQL');
 $clientName  = ($engine === 'pgsql' ? 'psql' : 'mysql');
 $defaultPort = ($engine === 'pgsql' ? 5432 : 3306);
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)($_POST['token'] ?? ''))) {
+// PHP drops the whole body, token included, when it is over post_max_size: say that, not "CSRF".
+$postMax = ini_parse_quantity((string)ini_get('post_max_size'));
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $postMax > 0 && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > $postMax) {
+    $msg = 'Upload failed: the request is larger than post_max_size (' . ini_get('post_max_size') . '). Nothing was restored.';
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)($_POST['token'] ?? ''))) {
     $msg = 'Invalid CSRF token. Reload this page and submit the form again.';
-} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['dump']['tmp_name'])) {
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_FILES['dump']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+    $code = $_FILES['dump']['error'] ?? UPLOAD_ERR_NO_FILE;
+    $reasons = [
+        UPLOAD_ERR_INI_SIZE   => 'the file is larger than upload_max_filesize (' . ini_get('upload_max_filesize') . ')',
+        UPLOAD_ERR_FORM_SIZE  => 'the file is too large',
+        UPLOAD_ERR_PARTIAL    => 'only part of the file arrived',
+        UPLOAD_ERR_NO_FILE    => 'no file was sent',
+        UPLOAD_ERR_NO_TMP_DIR => 'the server has no temporary directory',
+        UPLOAD_ERR_CANT_WRITE => 'the server could not write the file (is /tmp full?)',
+    ];
+    $msg = 'Upload failed: ' . ($reasons[$code] ?? "error code $code") . '. Nothing was restored.';
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $host = trim((string)($_POST['host']     ?? ''));
     $port = (int)         ($_POST['port']     ?? $defaultPort);
     $user = trim((string)($_POST['user']     ?? ''));
@@ -252,8 +272,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
         $msg = 'Port must be between 1 and 65535.';
     } elseif (!hasLogin($pwds, $verified, $engine === 'pgsql' ? 'pgsql' : 'server', $servers, $user, hash_hmac('sha256', $pass, $loginKey))) {
         $msg = "No Adminer login for $user on $host:$port with this password in this session. Log in to that server in Adminer first.";
-    } elseif ($_FILES['dump']['error'] !== UPLOAD_ERR_OK) {
-        $msg = sprintf('Upload error (code %d).', $_FILES['dump']['error']);
     } else {
         // ---- Private work directory ----------------------------------------
         // The password file and the staged dump live in a 0700 directory that
@@ -340,8 +358,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                 //
                 // No transaction: DDL commits implicitly, so wrapping the stream
                 // would not make a failed restore atomic. It can be partial.
-                $script = sprintf(
-                    'set -o pipefail; %s < %s | /usr/bin/mysql --defaults-extra-file=%s %s %s %s %s --connect-timeout=30 --ssl-verify-server-cert=0 --default-character-set=utf8mb4 --local-infile=0 --sandbox 2>&1',
+                // What can be known beforehand is checked first: that the whole
+                // file decompresses, and that a dump whose header says mysqldump
+                // or mariadb-dump ends with that tool's "-- Dump completed".
+                $check = sprintf(
+                    'umask 077; set -o pipefail; %1$s < %2$s | tail -c 4096 > %3$s || exit 65;'
+                    . ' if { %1$s < %2$s 2>/dev/null | head -n 10 || :; } | grep -qE "^-- (MariaDB|MySQL) dump "; then dumper=1; else dumper=; fi;'
+                    . ' if ! grep -v "^[[:space:]]*\$" %3$s | tail -n 1 | grep -q "^-- Dump completed"; then'
+                    . ' [ -z "$dumper" ] || exit 66;'
+                    . ' echo "warning: the file has no \"-- Dump completed\" line, so it cannot be checked for completeness" >&2; fi;',
+                    $decomp,
+                    escapeshellarg($staged),
+                    escapeshellarg("$work/tail")
+                );
+                $script = $check . sprintf(
+                    ' %s < %s | /usr/bin/mysql --defaults-extra-file=%s %s %s %s %s --connect-timeout=30 --ssl-verify-server-cert=0 --default-character-set=utf8mb4 --local-infile=0 --sandbox 2>&1',
                     $decomp,
                     escapeshellarg($staged),
                     escapeshellarg($cnf),
@@ -365,6 +396,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                 // It returns no row while a transaction that wrote something is
                 // still open, so a COMMIT that a cut-off statement parsed as
                 // something else (`... AS COMMIT;`) does not count either.
+                // The function that says so depends on the server: 13+, 10-12,
+                // older (the transaction's lock), CockroachDB (its own SHOW).
+                //
+                // Before the COMMIT a marker goes to stderr (\warn: unbuffered
+                // and no statement, so it cannot complete a truncated one). From
+                // there on a failure means the outcome is unknown.
                 //
                 // The connection parameters are PG* variables, never a
                 // --dbname argument, which libpq would parse as a connection
@@ -380,9 +417,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                 // out), so sed drops exactly those two lines.
                 $key = bin2hex(random_bytes(16));
                 $sentinel = 'restore-ok-' . bin2hex(random_bytes(16));
+                $marker = 'restore-commit-' . bin2hex(random_bytes(16));
+                $ok_sql = "SELECT '$sentinel'";
+                file_put_contents("$work/commit.sql", implode("\n", [
+                    '',
+                    "\\unrestrict $key",
+                    "\\warn $marker",
+                    'COMMIT;',
+                    "SELECT pg_catalog.current_setting('server_version_num')::int >= 130000 AS v13,"
+                        . " pg_catalog.current_setting('server_version_num')::int >= 100000 AS v10,"
+                        . " pg_catalog.version() LIKE '%CockroachDB%' AS crdb \\gset",
+                    '\\if :crdb',
+                    "$ok_sql FROM [SHOW transaction_status] WHERE transaction_status = 'NoTxn';",
+                    '\\elif :v13',
+                    "$ok_sql WHERE pg_catalog.pg_current_xact_id_if_assigned() IS NULL;",
+                    '\\elif :v10',
+                    "$ok_sql WHERE pg_catalog.txid_current_if_assigned() IS NULL;",
+                    '\\else',
+                    "$ok_sql WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'transactionid');",
+                    '\\endif',
+                    '',
+                ]));
+                chmod("$work/commit.sql", 0600);
                 $script = sprintf(
                     "set -o pipefail; { printf '%%s\\n' %s; printf 'BEGIN;\\n'; %s < %s | sed -e %s -e %s -e %s -e %s; rc=\$?;"
-                    . " if [ \"\$rc\" -eq 0 ]; then printf '\\n%%s\\nCOMMIT;\\n%%s\\n' %s %s; fi; exit \"\$rc\"; }"
+                    . ' if [ "$rc" -eq 0 ]; then cat %s; fi; exit "$rc"; }'
                     . ' | /usr/bin/psql -X --no-password --quiet -At -v ON_ERROR_STOP=1 -f -',
                     escapeshellarg('\\restrict ' . $key),
                     $decomp,
@@ -391,8 +450,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                     escapeshellarg('$!N'),
                     escapeshellarg('${/^\\\\unrestrict [[:alnum:]]*\\n\\{0,1\\}$/d}'),
                     escapeshellarg('P;D'),
-                    escapeshellarg('\\unrestrict ' . $key),
-                    escapeshellarg("SELECT '$sentinel' WHERE pg_current_xact_id_if_assigned() IS NULL;")
+                    escapeshellarg("$work/commit.sql")
                 );
             }
 
@@ -517,37 +575,64 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                 $stderr = ($dropped[2] ? sprintf("[%s of earlier output not shown]\n", fmtBytes($dropped[2])) : '') . $outBuf[2];
 
                 $committed = false;
+                $commitSent = false;
                 if ($engine === 'pgsql') {
                     $stdout = str_replace($sentinel . "\n", '', $stdout, $committed);
                     $committed = $committed > 0;
+                    $stderr = str_replace($marker . "\n", '', $stderr, $commitSent);
+                    $commitSent = $commitSent > 0;
                 }
 
                 $elapsed = microtime(true) - $startedAt;
+
+                // What a failed or stopped restore left behind, never claiming more than is known.
+                if ($engine !== 'pgsql') {
+                    $left = 'Statements before the failure may already be applied.';
+                } elseif ($committed) {
+                    $left = 'The COMMIT went through: the restore is in the database.';
+                } elseif ($commitSent) {
+                    $left = 'The COMMIT was sent but not confirmed: whether the restore is in the database is unknown. Check the target before running it again.';
+                } else {
+                    $left = 'The failure came before this page\'s COMMIT, so its transaction was not committed; what was committed on its own (a COMMIT in the dump, as pg_dump writes around large objects; CockroachDB commits before DDL) stays: check the target.';
+                }
 
                 if ($timedOut) {
                     $msg = sprintf(
                         "Restore STOPPED: the request ran longer than %d s (upload included) and the client was killed.\n"
                         . "  file: %s (%s, %s)\n"
-                        . ($engine === 'pgsql'
-                            ? "  The single transaction was not committed (unless the dump committed on its own, as pg_dump does around large objects).\n"
-                            : "  Statements that already ran stay applied.\n")
+                        . "  %s\n"
                         . "\n--- $clientName stdout ---\n%s\n--- $clientName stderr ---\n%s",
                         $limit,
                         $_FILES['dump']['name'],
                         fmtBytes($stagedSize),
                         $fmt,
+                        $left,
                         $stdout, $stderr
+                    );
+                } elseif ($engine === 'mysql' && ($rc === 65 || $rc === 66)) {
+                    $msg = sprintf(
+                        "Restore FAILED: %s. Nothing was restored.\n"
+                        . "  file: %s (%s, %s)\n"
+                        . "\n--- stderr ---\n%s",
+                        $rc === 65
+                            ? "the $fmt file is truncated or corrupt"
+                            : 'the file says it comes from mysqldump or mariadb-dump but does not end with "-- Dump completed": it is incomplete',
+                        $_FILES['dump']['name'],
+                        fmtBytes($stagedSize),
+                        $fmt,
+                        $stderr
                     );
                 } elseif ($rc === 0 && $engine === 'pgsql' && !$committed) {
                     $msg = sprintf(
                         "Restore FAILED (exit code 0, %.2f s).\n"
                         . "  file: %s (%s, %s)\n"
-                        . "  psql finished without confirming the COMMIT: the dump ended inside a COPY block or was truncated. Nothing was committed.\n"
+                        . "  psql finished without confirming the COMMIT: the dump ended inside a COPY block or was truncated. %s\n"
                         . "\n--- $clientName stdout ---\n%s\n--- $clientName stderr ---\n%s",
                         $elapsed,
                         $_FILES['dump']['name'],
                         fmtBytes($stagedSize),
                         $fmt,
+                        $commitSent ? 'Check the target before running it again.' : 'Nothing was committed by this page.',
                         $stdout, $stderr
                     );
                 } elseif ($rc === 0) {
@@ -572,15 +657,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid($sessionToken, (string)(
                     $msg = sprintf(
                         "Restore FAILED (exit code %d, %.2f s).\n"
                         . "  file: %s (%s, %s)\n"
-                        . ($engine === 'pgsql'
-                            ? "  The single transaction was rolled back, unless the dump committed on its own (pg_dump does around large objects): check the target.\n"
-                            : "  Statements before the failure may already be applied.\n")
+                        . "  %s\n"
                         . ($fmt !== 'plain SQL' ? "  A truncated or corrupt $fmt file also ends here.\n" : '')
                         . "\n--- $clientName stdout ---\n%s\n--- $clientName stderr ---\n%s",
                         $rc, $elapsed,
                         $_FILES['dump']['name'],
                         fmtBytes($stagedSize),
                         $fmt,
+                        $left,
                         $stdout, $stderr
                     );
                 }

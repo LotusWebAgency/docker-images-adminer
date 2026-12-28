@@ -15,7 +15,7 @@ ARG UARCH=baseline
 
 # The family Wolfi base (kit/wolfi-base.digest), used by the nginx build stage only; the image
 # itself is lotuswebagency/php. CI verifies its Chainguard signature before building.
-ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:a3d83c66a74e1b56efd55040a69a92e1f7b6d23176636e404379be291b7902f2
+ARG WOLFI_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc
 
 # nginx mainline, compiled here with the family kit. The sha256 is of the tarball at the URL
 # below; update both in one commit. Source: https://nginx.org/download/ (latest mainline).
@@ -101,6 +101,7 @@ COPY ./docker-entrypoint.sh /usr/local/bin/
 # against (so: names); the base ships them already, so this only guards against drift.
 RUN --mount=from=nginx-build,source=/out/runtime-dependencies,target=/tmp/runtime-dependencies \
     set -eux; \
+    apk upgrade --no-cache; \
     apk add --no-cache \
         $(cat /tmp/runtime-dependencies) \
         mariadb-connector-c \

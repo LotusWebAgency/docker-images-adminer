@@ -34,25 +34,22 @@
  *     ("pigz" / "pzst") doubles as the file extension. We use "pigz" rather
  *     than "gz" so we don't collide with Adminer's built-in `output=gz`.
  *
+ * A dump that fails (or whose client goes away) leaves the compressed stream unfinished, see
+ * dump-pipeline.php.
+ *
  * @author Vasilii Dementev
  * @license https://www.apache.org/licenses/LICENSE-2.0
  */
 
+require_once __DIR__ . '/dump-pipeline.php';
+
 
 /** Shared streaming-through-subprocess implementation. Concrete plugins
- *  define key()/label()/argv()/contentType()/isAvailable() and `use` this. */
+ *  define key()/label()/argv()/contentType()/poison()/isAvailable() and `use` this. */
 trait AdminerProcOpenCompressTrait
 {
-    /** @var resource|null proc_open() process handle */
-    private $proc = null;
-    /** @var resource|null pipe to write SQL into */
-    private $stdin = null;
-    /** @var resource|null pipe to read compressed bytes from */
-    private $stdout = null;
-    /** @var resource|null stderr (drained every chunk to avoid a 64 KiB blockage) */
-    private $stderr = null;
-    /** @var string accumulated stderr — emitted to error_log at FINAL */
-    private $stderrBuf = '';
+    /** @var DumpPipe|null the running compressor */
+    private $pipe = null;
 
     function dumpOutput()
     {
@@ -72,32 +69,10 @@ trait AdminerProcOpenCompressTrait
             ? 'sql'
             : ($multi_table ? 'tar' : 'csv');
 
-        // All three streams as pipes. We drain stderr every chunk — leaving it
-        // unread would let any stray compressor warning fill the kernel pipe
-        // (~64 KiB) and the child would block on stderr → truncated dump
-        // hanging mid-stream. (We can't redirect to /dev/null because
-        // open_basedir doesn't include /dev.)
-        $descriptors = array(
-            0 => array('pipe', 'r'),
-            1 => array('pipe', 'w'),
-            2 => array('pipe', 'w'),
-        );
-
-        $this->proc = proc_open($this->argv(), $descriptors, $pipes);
-        if (!is_resource($this->proc)) {
-            return null;
+        $this->pipe = DumpPipe::start($this->argv(), $this->poison());
+        if (!$this->pipe) {
+            NativeDump::refuse('The compressor could not be started.', 500);
         }
-
-        $this->stdin  = $pipes[0];
-        $this->stdout = $pipes[1];
-        $this->stderr = $pipes[2];
-
-        // Non-blocking on the read side so we can drain mid-stream without
-        // hanging when the compressor hasn't produced output yet (pigz holds
-        // a 128 KiB block, zstd holds its window). Stderr too — drained
-        // alongside stdout so it can't fill and deadlock the child.
-        stream_set_blocking($this->stdout, false);
-        stream_set_blocking($this->stderr, false);
 
         self::tuneDumpSession();
 
@@ -118,7 +93,7 @@ trait AdminerProcOpenCompressTrait
             );
         });
 
-        // Bounded buffer — each callback gets at most ~64 KiB of raw SQL.
+        // Bounded buffer — each callback gets at most ~64 KiB of raw SQL (or one longer statement).
         ob_start(array($this, 'pipeChunk'), 65536);
 
         return $format;
@@ -169,97 +144,28 @@ trait AdminerProcOpenCompressTrait
         @$conn->query('START TRANSACTION WITH CONSISTENT SNAPSHOT');
     }
 
-    /** ob_start callback. Returns whatever compressed bytes are ready. */
+    /** ob_start callback. Returns whatever compressed bytes are ready. After a failure the
+     *  compressor is gone and the rest of the SQL is dropped, never sent uncompressed. */
     function pipeChunk($string, $state)
     {
-        if ($this->proc === null) {
-            return $string;
+        if ($this->pipe === null) {
+            return '';
         }
-
-        $out = '';
-
-        // 1. Write input. Loop on partial writes — the kernel pipe is ~64 KiB
-        //    so a full ob chunk may not fit in one go.
-        $offset = 0;
-        $len = strlen($string);
-        while ($offset < $len) {
-            $n = fwrite($this->stdin, substr($string, $offset));
-            if ($n === false || $n === 0) {
-                // stdin full or compressor gone. Drain stdout to make room,
-                // then retry — if even that drains nothing, give up; FINAL
-                // will surface stderr.
-                $drained = $this->drain();
-                if ($drained === '') {
-                    break;
-                }
-                $out .= $drained;
-                continue;
-            }
-            $offset += $n;
+        $end = (bool)($state & PHP_OUTPUT_HANDLER_FINAL);
+        $out = connection_aborted() ? null : $this->pipe->write($string);
+        if ($out !== null && $end && !AdminerDumpGuard::failed()) {
+            $done = $this->pipe->finish(function (string $bytes) use (&$out) {
+                $out .= $bytes;
+            });
+            $this->pipe = null;
+            return $done ? $out : $out . $this->poison();
         }
-
-        // 2. Drain stdout (compressed data → client) AND stderr (discarded,
-        //    but must be read to prevent the child blocking on writes to it).
-        $out .= $this->drain();
-        $this->drainStderr();
-
-        if ($state & PHP_OUTPUT_HANDLER_FINAL) {
-            // 3. Signal EOF and let the compressor flush its last block(s).
-            fclose($this->stdin);
-            $this->stdin = null;
-
-            // Switch to blocking for the tail: bounded by how long the
-            // compressor takes to finish remaining work — milliseconds.
-            stream_set_blocking($this->stdout, true);
-            while (!feof($this->stdout)) {
-                $chunk = fread($this->stdout, 65536);
-                if ($chunk === false || $chunk === '') break;
-                $out .= $chunk;
-            }
-            fclose($this->stdout);
-            $this->stdout = null;
-
-            // Final stderr drain + close.
-            $this->drainStderr();
-            fclose($this->stderr);
-            $this->stderr = null;
-
-            $rc = proc_close($this->proc);
-            $this->proc = null;
-            if ($rc !== 0 || $this->stderrBuf !== '') {
-                error_log('[AdminerProcOpenCompress ' . $this->key()
-                    . '] exit=' . $rc
-                    . ' stderr=' . trim(substr($this->stderrBuf, 0, 500)));
-            }
-        }
-
-        return $out;
-    }
-
-    /** Non-blocking read of everything currently available on stdout. */
-    private function drain(): string
-    {
-        $out = '';
-        while (true) {
-            $chunk = fread($this->stdout, 65536);
-            if ($chunk === false || $chunk === '') {
-                break;
-            }
-            $out .= $chunk;
+        if ($out === null || $end) {
+            $poison = $this->pipe->abort();
+            $this->pipe = null;
+            return $out . $poison;
         }
         return $out;
-    }
-
-    /** Non-blocking read of stderr. Discarded, but read to prevent blocking. */
-    private function drainStderr(): void
-    {
-        while (true) {
-            $chunk = fread($this->stderr, 65536);
-            if ($chunk === false || $chunk === '') {
-                break;
-            }
-            $this->stderrBuf .= $chunk;
-        }
     }
 }
 
@@ -273,6 +179,7 @@ class AdminerDumpPigz extends Adminer\Plugin
     private function key(): string             { return 'pigz'; }
     private function label(): string           { return 'gzip (pigz, parallel)'; }
     private function contentType(): string     { return 'application/gzip'; }
+    private function poison(): string          { return "\x1f\x8b\x08\x00"; }
     protected function fileExtension(): string { return 'gz'; }
 
     private function isAvailable(): bool
@@ -308,6 +215,7 @@ class AdminerDumpPzst extends Adminer\Plugin
     private function key(): string             { return 'pzst'; }
     private function label(): string           { return 'Zstandard (zstd CLI, parallel)'; }
     private function contentType(): string     { return 'application/zstd'; }
+    private function poison(): string          { return "\x28\xb5\x2f\xfd"; }
     protected function fileExtension(): string { return 'zst'; }
 
     private function isAvailable(): bool
