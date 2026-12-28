@@ -9,6 +9,8 @@
 # outside $ORIGIN. On aarch64 the branch protection is audited in the code
 # (-mbranch-protection=standard is not enforced at link time): more than half of
 # a non-Wolfi file's exported functions must start with bti or paciasp/pacibsp.
+# An executable that exports none needs at least one bti or paciasp/pacibsp; a
+# shared object without exports, or a file without code, passes.
 # ELF_AUDIT_PAC_ONLY="<glob> ..." lists image paths where PAC landing pads alone
 # pass on arm64: such a file needs at least one paciasp/pacibsp and is exempt
 # from the half-of-exports rule. The .note.gnu.property BTI/PAC bit is not
@@ -84,13 +86,19 @@ while IFS= read -r f; do
     if grep -q AArch64 <<<"$h"; then
         arm=$((arm + 1))
         if grep -qxF "${f#"$D"}" "$D.apk"; then :
+        # Data only (no code in any executable section): there is nothing to branch to.
+        elif [ -z "$(readelf -SW "$f" | awk '/^ *\[ *[0-9]+\]/ && $(NF-3) ~ /X/ && $(NF-5) !~ /^0+$/')" ]; then :
         elif r="$(pads "$f")"; then
             read -r nexp npad nbti npac <<<"$r"
             bti=$((bti + nbti)); pac=$((pac + npac))
             if pac_only "${f#"$D"}"; then
                 [ "$npac" -gt 0 ] || why+=" no-PAC"
-            else
-                [ "$nexp" -eq 0 ] || [ $((npad * 2)) -gt "$nexp" ] || why+=" no-BTI/PAC($npad/$nexp exports)"
+            elif [ "$nexp" -gt 0 ]; then
+                [ $((npad * 2)) -gt "$nexp" ] || why+=" no-BTI/PAC($npad/$nexp exports)"
+            # Stripped, nothing exported: no sample, so demand a pad anywhere in an
+            # executable (it has an interpreter or an entry point; a library has neither).
+            elif [ $((nbti + npac)) -eq 0 ] && { grep -q INTERP <<<"$l" || ! grep -qE 'Entry point address: +0x0$' <<<"$h"; }; then
+                why+=" no-BTI/PAC(no exports, no landing pads)"
             fi
         else why+=" no-aarch64-disassembler"; fi
     fi

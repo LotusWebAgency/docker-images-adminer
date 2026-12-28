@@ -17,8 +17,8 @@ CPU the container was given.
 | `standalone` | PHP's built-in server on port 8080. One process tree, no nginx. |
 | `fpm` | Bare php-fpm on port 9000, for an existing web server. |
 | `mysql-only-nginx`, `mysql-only-standalone`, `mysql-only-fpm` | MySQL and MariaDB only — the lightest build. |
-| `6.3.3-nginx`, `6.3-nginx`, `6.3.3-mysql-only-nginx`, … | The same tags pinned to an Adminer version. |
-| `latest-v3`, `nginx-v3`, `standalone-v3`, `fpm-v3`, `mysql-only-*-v3`, `6.3.3-nginx-v3`, … | Every tag above with `-v3` appended: built on the `-v3` PHP images, with nginx compiled for the same level. |
+| `6.3.4-nginx`, `6.3-nginx`, `6.3.4-mysql-only-nginx`, … | The same tags pinned to an Adminer version. |
+| `latest-v3`, `nginx-v3`, `standalone-v3`, `fpm-v3`, `mysql-only-*-v3`, `6.3.4-nginx-v3`, … | Every tag above with `-v3` appended: built on the `-v3` PHP images, with nginx compiled for the same level. |
 
 Version tags are read out of the image *after* it is built and tested, so a tag
 can never claim an Adminer version the image does not contain.

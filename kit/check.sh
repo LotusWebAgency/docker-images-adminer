@@ -63,6 +63,38 @@ while IFS=: read -r file line text; do
   done <<<"$found"
 done < <(grep -rInE 'wolfi-base[^[:space:]"'"'"']*@sha256:[0-9a-f]{64}' "$repo" --exclude-dir=.git --exclude='*.md' || true)
 
+# A Dockerfile may not use wolfi-base without a digest. Comments and stage names are not
+# references, and a bare word (`apk add wolfi-base`) is one only where an image is expected.
+unpinned() {
+  awk -v q="'" '
+    /^[[:space:]]*#/ { next }
+    {
+      if (!continued) instruction = toupper($1)
+      continued = /\\[[:space:]]*$/
+      n = split($0, t, "[][[:space:]\"=,{}();<>|&\\\\" q "]+")
+      prev = ""
+      for (i = 1; i <= n; i++) {
+        ref = t[i]
+        if (ref == "") continue
+        low = tolower(ref)
+        if (instruction == "FROM" && tolower(prev) == "as") { stage[low] = 1 }
+        else if (ref ~ /(^|\/)wolfi-base([:@][^\/]*)?$/ && ref !~ /@sha256:[0-9a-f]+$/) {
+          image_position = instruction ~ /^(FROM|ARG|ENV)$/ || prev ~ /^(--)?from$/
+          if (ref ~ /[\/:@]/ || (image_position && !(low in stage))) print FNR ": " ref
+        }
+        prev = ref
+      }
+    }
+  ' "$1"
+}
+while IFS= read -r -d '' file; do
+  while IFS= read -r hit; do
+    [ -z "$hit" ] || err "${file#"$repo"/}" "line ${hit%%: *} uses ${hit#*: } without the family digest $family"
+  done <<<"$(unpinned "$file")"
+done < <(find "$repo" \( -path "$repo/.git" -o -path "$repo/kit" \) -prune -o -type f \
+  \( -iname 'Dockerfile' -o -iname 'Dockerfile.*' -o -iname '*.Dockerfile' -o -iname 'Containerfile' \) \
+  ! -name '*.md' ! -name '*.dockerignore' -print0)
+
 [ "$fail" = 0 ] || exit 1
 
 if git -C "$src" rev-parse -q --verify 'v1^{commit}' >/dev/null; then

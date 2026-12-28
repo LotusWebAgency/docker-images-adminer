@@ -14,8 +14,8 @@ database, or MySQL/MariaDB only. Pick by how you want it served.
 | `standalone` | PHP's built-in server on `:8080`. No nginx, smallest moving parts. |
 | `fpm` | Bare php-fpm on `:9000`, for an existing web server in front. |
 | `mysql-only-nginx`, `mysql-only-standalone`, `mysql-only-fpm` | The same flavors, MySQL and MariaDB only. The lightest build. |
-| `6.3.3-nginx`, `6.3-nginx`, `6.3.3-mysql-only-nginx`, … | Any of the above, pinned to an Adminer version. |
-| `latest-v3`, `nginx-v3`, `standalone-v3`, `fpm-v3`, `mysql-only-*-v3`, `6.3.3-nginx-v3`, … | Every tag above with `-v3` appended: built on the `-v3` PHP images, with nginx compiled for x86-64-v3 (amd64) or armv9-a (arm64). Newer CPUs only; see the [README](README.md#tags). |
+| `6.3.4-nginx`, `6.3-nginx`, `6.3.4-mysql-only-nginx`, … | Any of the above, pinned to an Adminer version. |
+| `latest-v3`, `nginx-v3`, `standalone-v3`, `fpm-v3`, `mysql-only-*-v3`, `6.3.4-nginx-v3`, … | Every tag above with `-v3` appended: built on the `-v3` PHP images, with nginx compiled for x86-64-v3 (amd64) or armv9-a (arm64). Newer CPUs only; see the [README](README.md#tags). |
 | `mysql-nginx`, `mysql-standalone`, `mysql-fpm` | Deprecated aliases of the baseline full images (no `-v3` form). |
 
 Version tags are read out of the image *after* it is built and tested, so a tag
