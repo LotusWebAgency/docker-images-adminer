@@ -349,6 +349,7 @@ cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/LotusWebAgency/docker-images-workflows/\.github/workflows/build-image\.yml@' \
   --certificate-github-workflow-repository LotusWebAgency/docker-images-adminer \
+  --certificate-github-workflow-ref refs/heads/main \
   lotuswebagency/adminer:latest
 ```
 
