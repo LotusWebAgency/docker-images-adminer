@@ -82,6 +82,33 @@ ALL_EXTENSIONS="mysqli pdo_mysql pgsql pdo_pgsql sqlite3 pdo_sqlite pdo_dblib mo
 MYSQL_EXTENSIONS="mysqli pdo_mysql zip zstd"
 ALL_DRIVERS="MySQL PostgreSQL SQLite MS_SQL Oracle ClickHouse Elasticsearch MongoDB Redis SimpleDB"
 
+# qemu_crash STATUS OUTPUT: the process died of a signal or QEMU says it crashed, and PHP warned of
+# nothing. (255 is PHP's own fatal error, not a signal.)
+qemu_crash() {
+    case "$2" in
+        *Warning:*) return 1 ;;
+        *"QEMU internal SIG"*|*"qemu: uncaught target signal"*) return 0 ;;
+    esac
+    [ "$1" -gt 128 ] && [ "$1" -lt 192 ]
+}
+# check_php DESC NAME CODE [quiet]: `php -r CODE` in the container NAME exits 0, and with "quiet"
+# prints nothing. Emulated, a run that QEMU crashed is repeated, at most 3 runs in all.
+check_php() {
+    _try=1
+    while :; do
+        _rc=0
+        _out="$(docker exec "$2" php -r "$3" 2>&1)" || _rc=$?
+        { [ "$EMULATED" = 1 ] && [ "$_try" -lt 3 ] && qemu_crash "$_rc" "$_out"; } || break
+        _try=$((_try + 1))
+    done
+    if [ "$_rc" = 0 ] && { [ "${4:-}" != quiet ] || [ -z "$_out" ]; }; then
+        pass "$1"
+    else
+        fail "$1"
+        printf '      exit %s, output: %s\n' "$_rc" "$_out"
+    fi
+}
+
 has_ext() { printf '%s\n' "$MODS" | grep -qix "$1"; }
 has_bin() { docker exec "$1" test -x "$2"; }
 # Only the amd64 build with every driver carries the oci8 extension.
@@ -105,7 +132,7 @@ check_extensions() {
     fi
     # The PHP side has to load cleanly: a missing shared library behind
     # pdo_dblib or oci8 shows up as a startup warning, not as a missing module.
-    check "php starts without warnings" '[ -z "$(docker exec '"$1"' php -r "" 2>&1)" ]'
+    check_php "php starts without warnings" "$1" '' quiet
 }
 
 check_clients() {
@@ -1364,7 +1391,7 @@ test_standalone() {
     if [ "$EMULATED" = 0 ]; then
         check "forks CLI server workers" '[ "$(docker top '"$name"' | grep -c "php -S")" -gt 1 ]'
     fi
-    check "opcache on in CLI SAPI"     'docker exec '"$name"' php -r "exit(is_array(opcache_get_status(false)) ? 0 : 1);"'
+    check_php "opcache on in CLI SAPI" "$name" 'exit(is_array(opcache_get_status(false)) ? 0 : 1);'
     check_extensions "$name"
     check_drivers "$base/"
     if [ "$TESTS" = full ]; then
@@ -1467,7 +1494,7 @@ test_fpm() {
 
     check "container running"          '[ "$(docker inspect -f "{{.State.Running}}" '"$name"')" = "true" ]'
     check "healthy"                    '[ "$(docker inspect -f "{{.State.Health.Status}}" '"$name"')" = "healthy" ]'
-    check "php-fpm on :9000"           'docker exec '"$name"' php -r "@fsockopen(\"127.0.0.1\",9000) or exit(1);"'
+    check_php "php-fpm on :9000"       "$name" '@fsockopen("127.0.0.1",9000) or exit(1);'
     check_extensions "$name"
     if [ "$TESTS" = full ]; then
         check_clients "$name"
@@ -1487,7 +1514,7 @@ test_fpm() {
     start fpm-ro --read-only --cap-drop ALL --security-opt no-new-privileges \
         --tmpfs /tmp:uid=33,gid=33 "$image"
     ro_checks "$ro"
-    check "php-fpm on :9000"           'docker exec '"$ro"' php -r "@fsockopen(\"127.0.0.1\",9000) or exit(1);"'
+    check_php "php-fpm on :9000"       "$ro" '@fsockopen("127.0.0.1",9000) or exit(1);'
     check "runs as www-data"           '[ "$(docker exec '"$ro"' id -u)" = 33 ]'
     check "no effective capabilities"  '[ "$(capeff '"$ro"')" = 0000000000000000 ]'
 }
