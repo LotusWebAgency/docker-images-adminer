@@ -6,7 +6,7 @@ on:
     branches: [main]
   workflow_dispatch:
   schedule:
-    - cron: "40 3 * * 1" # weekly rebuild: fresh php base layers, Wolfi base and package updates
+    - cron: "40 3 * * 3" # Wednesday, after the php base rebuild (Monday night into Tuesday): fresh layers and packages
 
 concurrency:
   group: ci-${{ github.ref }}

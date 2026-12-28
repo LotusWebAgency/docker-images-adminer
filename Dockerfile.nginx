@@ -101,6 +101,7 @@ COPY ./docker-entrypoint.sh /usr/local/bin/
 # against (so: names); the base ships them already, so this only guards against drift.
 RUN --mount=from=nginx-build,source=/out/runtime-dependencies,target=/tmp/runtime-dependencies \
     set -eux; \
+    apk upgrade --no-cache; \
     apk add --no-cache \
         $(cat /tmp/runtime-dependencies) \
         mariadb-connector-c \

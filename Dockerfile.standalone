@@ -66,6 +66,7 @@ COPY ./docker-entrypoint.sh /usr/local/bin/
 # Client, amd64 only) and MongoDB (the base's shared mongodb module). ClickHouse,
 # Elasticsearch, Redis and SimpleDB speak HTTP or raw sockets and need no extension.
 RUN set -eux; \
+    apk upgrade --no-cache; \
     apk add --no-cache mariadb-connector-c pigz; \
     # The base's MariaDB client looks for its auth plugins in a directory no
     # package fills, so it cannot log in to MySQL 8's caching_sha2_password
