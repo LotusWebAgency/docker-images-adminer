@@ -71,6 +71,7 @@ function adminer_object()
         \AdminerDumpPigz::class,          // parallel gzip via pigz CLI (all cores)
         \AdminerDumpPzst::class,          // parallel zstd via zstd CLI -T0 (all cores)
         \AdminerDumpZstd::class,          // single-core in-process Zstandard
+        \AdminerDumpGuard::class,         // fails the compressed outputs when the dump is not whole
         \AdminerFastRestoreLink::class,   // sidebar link to /adminer/restore.php
         \AdminerDumpDate::class,          // timestamp in dump filename
         \AdminerVersionNoverify::class,   // disable "new version available" check
