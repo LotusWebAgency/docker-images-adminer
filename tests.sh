@@ -1286,9 +1286,9 @@ test_fpm_query_log() {
     check "query log: ADMINER_QUERY_LOG reaches the FPM workers" 'docker exec '"$P-qlog"' grep -q logged-query /tmp/q.log'
 }
 
-# stopped NAME: the container has exited, within 30 s.
+# stopped NAME SECONDS: the container has exited, within that many seconds.
 stopped() {
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 "$2"); do
         [ "$(docker inspect -f '{{.State.Running}}' "$1")" = false ] && return 0
         sleep 1
     done
@@ -1303,14 +1303,20 @@ test_processes() {
         start "children-$mc" -e PHP_FPM_MAX_CHILDREN="$mc" -p 127.0.0.1::8080 "$1"
         check "PHP_FPM_MAX_CHILDREN=$mc serves" 'curl -sf --max-time 30 '"$(base_of "$P-children-$mc")"'/'
     done
+    # A killed or crashed master has to end the container with a failure, whatever its workers do;
+    # TERM is an orderly exit, which only for php-fpm (nginx keeps the container) is a failure.
     mc=0
     for victim in "php-fpm: maste[r]" "nginx: maste[r]"; do
-        mc=$((mc + 1))
-        start "death-$mc" "$1"
-        docker exec "$P-death-$mc" sh -c 'for p in /proc/[0-9]*; do grep -qa "$1" $p/cmdline 2>/dev/null && kill ${p#/proc/}; done' sh "$victim" || true
-        check "the container exits when ${victim%%:*} dies" 'stopped "$P-death-'"$mc"'"'
+        for sig in TERM KILL SEGV; do
+            mc=$((mc + 1))
+            start "death-$mc" "$1"
+            docker exec "$P-death-$mc" sh -c 'for p in /proc/[0-9]*; do grep -qa "$1" $p/cmdline 2>/dev/null && kill -s "$2" ${p#/proc/}; done' sh "$victim" "$sig" || true
+            check "the container exits within 10 s when ${victim%%:*} gets SIG$sig" 'stopped "$P-death-'"$mc"'" 10'
+            if [ "$sig" != TERM ] || [ "${victim%%:*}" = php-fpm ]; then
+                check "... with a failure status" '[ "$(docker inspect -f "{{.State.ExitCode}}" "$P-death-'"$mc"'")" != 0 ]'
+            fi
+        done
     done
-    check "... with a failure status when php-fpm died" '[ "$(docker inspect -f "{{.State.ExitCode}}" "$P-death-1")" != 0 ]'
     start stop "$1"
     t0=$(date +%s)
     docker stop -t 20 "$P-stop" > /dev/null

@@ -86,9 +86,10 @@ case "${1:-nginx}" in
         trap 'stopping=1; kill -s TERM "$web" 2>/dev/null || :' TERM
         trap 'stopping=1; kill -s QUIT "$web" 2>/dev/null || :' QUIT
         trap 'stopping=1; kill -s INT "$web" 2>/dev/null || :' INT
+        # Polled, not `wait -n`: busybox's returns only for a job that ends with status 0, so a
+        # master that crashes or is killed would go unnoticed. Waiting for the sleep reaps it.
         while kill -0 "$web" 2>/dev/null && kill -0 "$fpm" 2>/dev/null; do
-            # shellcheck disable=SC3045 # the image's sh is busybox ash, which has wait -n
-            wait -n || :
+            sleep 1 || :
         done
         if ! kill -0 "$web" 2>/dev/null; then
             kill -s TERM "$fpm" 2>/dev/null || :
