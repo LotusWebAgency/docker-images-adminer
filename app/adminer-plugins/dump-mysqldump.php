@@ -42,34 +42,18 @@ class AdminerDumpMysqldumpZstd extends Adminer\Plugin
         list($server, $user, $password) = NativeDump::connection('server', 'mysqldump → zstd');
         list($tableStyle, $structure, $rows, $all, $withRows) = NativeDump::selection(\Adminer\tables_list());
 
-        $cnf = tempnam(sys_get_temp_dir(), 'adminer-my-');
-        if ($cnf === false) {
-            NativeDump::refuse('mysqldump failed: no temporary file.', 500);
-        }
-        register_shutdown_function(static function () use ($cnf) {
-            @unlink($cnf);
-        });
-        chmod($cnf, 0600);
-        // Quoted values with \ and " escaped, per my.cnf rules.
-        $options = '';
-        foreach (array(
-            'host' => $server['host'],
-            'port' => $server['port'],
-            'socket' => $server['socket'],
-            'user' => $user,
-            'password' => $password,
-        ) as $name => $value) {
-            if ($value !== '' || $name === 'password') {
-                $options .= $name . ' = "' . addcslashes($value, "\\\"") . "\"\n";
+        // No credential file, which a killed worker would leave behind: the password goes in the
+        // environment (as for pg_dump), everything else is one --option=value token each.
+        $connection = array('--user=' . $user);
+        foreach (array('host', 'port', 'socket') as $name) {
+            if ((string)$server[$name] !== '') {
+                $connection[] = "--$name=" . $server[$name];
             }
         }
-        file_put_contents($cnf, "[client]\n" . $options);
 
         // The image ships MariaDB's mysqldump: it dumps MySQL 8.4 but rejects MySQL-only flags
         // such as --set-gtid-purged, so only flags both know.
-        $client = array(
-            '/usr/bin/mysqldump',
-            '--defaults-extra-file=' . $cnf,   // has to come first
+        $client = array_merge(array('/usr/bin/mysqldump'), $connection, array(
             '--quick',                          // stream rows, don't buffer in client
             '--single-transaction',             // InnoDB consistent snapshot, no locks
             '--extended-insert',                // multi-row INSERTs (smaller + faster)
@@ -78,7 +62,7 @@ class AdminerDumpMysqldumpZstd extends Adminer\Plugin
             '--skip-dump-date',                 // omit volatile comment
             '--hex-blob',                       // binary-safe blob columns
             '--ssl-verify-server-cert=0',       // keep TLS but accept the self-signed server cert
-        );
+        ));
         // mysqldump adds DROP TABLE unless told otherwise.
         $drop = $tableStyle === 'DROP+CREATE' ? '--add-drop-table' : '--skip-add-drop-table';
         $triggers = empty($_POST['triggers']) ? '--skip-triggers' : '--triggers';
@@ -114,8 +98,8 @@ class AdminerDumpMysqldumpZstd extends Adminer\Plugin
             $suffix = "-- Dump completed\n";
         }
 
-        NativeDump::stream('mysqldump', $passes, array('PATH' => '/usr/local/bin:/usr/bin:/bin', 'LANG' => 'C.UTF-8'),
-            $identifier, $prefix, $suffix);
+        $env = array('PATH' => '/usr/local/bin:/usr/bin:/bin', 'LANG' => 'C.UTF-8', 'MYSQL_PWD' => $password);
+        NativeDump::stream('mysqldump', $passes, $env, $identifier, $prefix, $suffix);
     }
 
     protected $translations = array(

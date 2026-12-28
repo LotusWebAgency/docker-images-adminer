@@ -879,6 +879,14 @@ SQL
     check "export mysql: a query result through zstd CLI holds the result only" \
         '[ "$st" = 200 ] && zst_ok "$RT/query.zst" && [ "$(plain "$RT/query.zst" | grep -c .)" = 2 ] && plain "$RT/query.zst" | grep -q second'
 
+    # The native export leaves no file with the password, not even for a worker that is killed.
+    my_sql -e "create database pwdb; create table pwdb.t (v text); insert into pwdb.t values (repeat('p', 100)); create user pw identified by 'p\"w\\\\ #;x'; grant select on pwdb.* to pw"
+    adminer_login "$url" "$RT/pw.jar" server "$MYIP" pw 'p"w\ #;x'
+    st="$(export_post "$url/?server=$MYIP&username=pw&db=pwdb&dump=" "$RT/pw.jar" mzst "$RT/pw.zst" "tables[]=t" "data[]=t")"
+    check "export mysql: mysqldump gets a password with quotes, a backslash and spaces" \
+        '[ "$st" = 200 ] && plain "$RT/pw.zst" | grep -q pppp'
+    check "export mysql: no credential file in /tmp after a native export" '! docker exec '"$cont"' sh -c "ls /tmp/adminer-my-* 2>/dev/null | grep -q ."'
+
     # A dump that fails midway is never a complete frame.
     my_sql <<SQL
 create database fail; create database fail_r; use fail;
