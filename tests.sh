@@ -949,20 +949,24 @@ SQL
     for db in fatal:12000000 killed_mem:40000000; do
         my_sql -e "create database ${db%:*}; create table ${db%:*}.aa (v varchar(128)); insert into ${db%:*}.aa with recursive s(n) as (select 1 union all select n + 1 from s where n < 1000) select sha2(rand(), 512) from s; insert into ${db%:*}.aa select sha2(rand(), 512) from ${db%:*}.aa; insert into ${db%:*}.aa select sha2(rand(), 512) from ${db%:*}.aa; create table ${db%:*}.zz (v longtext); insert into ${db%:*}.zz values (repeat('x', ${db#*:}))"
     done
-    adm exp-mem -v "$RT/mem.ini:/usr/local/etc/php/conf.d/zz-mem.ini:ro"
-    adminer_login "$url" "$RT/mem.jar" server "$MYIP" root
     for db in fatal killed_mem; do
         for o in gz text pigz zst; do
-            export_post "$url/?server=$MYIP&username=root&db=$db&dump=" "$RT/mem.jar" "$o" "$RT/$db.$o" \
-                "tables[]=aa" "data[]=aa" "tables[]=zz" "data[]=zz" > /dev/null || true
-        done
-        for o in gz pigz zst; do
-            check "export mysql: $db: the $o output of a dump that died is refused by its tool" \
-                '[ -s "$RT/'"$db.$o"'" ] && case '"$o"' in zst) ! zst_ok "$RT/'"$db.$o"'" ;; *) ! gzip -t "$RT/'"$db.$o"'" ;; esac'
+            [ "$db:$o" = killed_mem:text ] && continue # nothing can mark a text file then
+            # A server of its own each time: php -S does not outlive its first process, which serves too.
+            adm exp-mem -v "$RT/mem.ini:/usr/local/etc/php/conf.d/zz-mem.ini:ro"
+            rm -f "$RT/mem.jar"
+            adminer_login "$url" "$RT/mem.jar" server "$MYIP" root
+            st="$(export_post "$url/?server=$MYIP&username=root&db=$db&dump=" "$RT/mem.jar" "$o" "$RT/$db.$o" \
+                "tables[]=aa" "data[]=aa" "tables[]=zz" "data[]=zz")" || true
+            if [ "$o" = text ]; then
+                check "export mysql: a fatal error during the dump marks the SQL text" \
+                    'docker logs "$cont" 2>&1 | grep -q "Allowed memory size" && grep -q "^EXPORT FAILED" "$RT/fatal.text"'
+            else
+                check "export mysql: $db: the $o output of a dump that died is refused by its tool" \
+                    '[ "$st" = 200 ] && case '"$o"' in zst) ! zst_ok "$RT/'"$db.$o"'" ;; *) ! gzip -t "$RT/'"$db.$o"'" ;; esac'
+            fi
         done
     done
-    check "export mysql: a fatal error during the dump marks the SQL text" \
-        'docker logs "$cont" 2>&1 | grep -q "Allowed memory size" && grep -q "^EXPORT FAILED" "$RT/fatal.text"'
 }
 
 # shellcheck disable=SC2034 # variables are read by the evals in check()
