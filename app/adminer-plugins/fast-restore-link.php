@@ -101,22 +101,9 @@ class AdminerFastRestoreLink extends Adminer\Plugin
             $params['db'] = \Adminer\DB;
         }
 
-        // Username: walk Adminer's session structure
-        //   $_SESSION['pwds'][$driver][$server][$user] = password
-        // and grab the first non-empty $user key.
-        if (!empty($_SESSION['pwds']) && is_array($_SESSION['pwds'])) {
-            foreach ($_SESSION['pwds'] as $serverMap) {
-                if (!is_array($serverMap)) continue;
-                foreach ($serverMap as $userMap) {
-                    if (!is_array($userMap)) continue;
-                    foreach (array_keys($userMap) as $user) {
-                        if ($user !== '' && $user !== null) {
-                            $params['user'] = (string)$user;
-                            return $params;
-                        }
-                    }
-                }
-            }
+        // The user of the connection being shown, not just any login of this session.
+        if (is_string($_GET['username'] ?? null) && $_GET['username'] !== '') {
+            $params['user'] = $_GET['username'];
         }
 
         return $params;
