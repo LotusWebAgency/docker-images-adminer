@@ -328,7 +328,9 @@ test_restore() {
     [ "$DRIVERS" = all ] && leg pg-exports test_pg_exports
     leg behaviour test_behaviour
     join_legs
+    # One at a time: with 150 MB+ dumps they have to fit a 4 vCPU / 16 GB CI runner.
     leg mysql-large test_mysql_large
+    join_legs
     [ "$DRIVERS" = all ] && leg pg-large test_pg_large
     join_legs
 
@@ -1125,15 +1127,20 @@ create table t (id int primary key, v varchar(128));
 insert into t with recursive s(n) as (select 1 union all select n + 1 from s where n < 1150000) select n, sha2(rand(), 512) from s;
 SQL
     Q="$url/?server=$MYIP&username=root&db=big&dump="
-    for o in text pigz pzst zst mzst; do
-        export_post "$Q" "$J" "$o" "$RT/big.$o" "tables[]=t" "data[]=t" > "$RT/big.$o.st" &
+    # Two exports at a time (see above).
+    for pair in "text pigz" "pzst zst" "gz mzst"; do
+        for o in $pair; do
+            export_post "$Q" "$J" "$o" "$RT/big.$o" "tables[]=t" "data[]=t" > "$RT/big.$o.st" &
+        done
+        wait
     done
-    wait
     # Adminer ends its dumps with the time: compare without the last line.
     ref="$(sed '$d' "$RT/big.text" | sha256sum)"
     check "export mysql: the plain dump is over 150 MB" '[ "$(wc -c < "$RT/big.text")" -gt 150000000 ]'
     check "export mysql: pigz output of 150 MB+ is byte for byte the plain dump" \
         '[ "$(cat "$RT/big.pigz.st")" = 200 ] && gzip -t "$RT/big.pigz" && [ "$(gzip -dc "$RT/big.pigz" | sed "\$d" | sha256sum)" = "$ref" ]'
+    check "export mysql: Adminer's own gzip output of 150 MB+ is byte for byte the plain dump" \
+        '[ "$(cat "$RT/big.gz.st")" = 200 ] && gzip -t "$RT/big.gz" && [ "$(gzip -dc "$RT/big.gz" | sed "\$d" | sha256sum)" = "$ref" ]'
     for o in pzst zst; do
         check "export mysql: $o output of 150 MB+ is byte for byte the plain dump" \
             '[ "$(cat "$RT/big.'$o'.st")" = 200 ] && zst_ok "$RT/big.'$o'" && [ "$(plain "$RT/big.'$o'" | sed "\$d" | sha256sum)" = "$ref" ]'
