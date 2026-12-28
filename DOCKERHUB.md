@@ -148,9 +148,11 @@ and variables that can't be read as other options, and runs them sandboxed
 and the other client-side commands in a dump are refused.
 
 The PostgreSQL client is version 19 in the all-drivers build: it dumps every
-older server too. A dump that fails before 64 KiB of compressed output is an
-error page; later the file is left unfinished, so `zstd -t` / `gzip -t` and
-Fast Restore reject it (Adminer's own `gzip` output is not checked).
+older server too. A native export that fails before 64 KiB of compressed output
+is an error page; later the file is left unfinished, so `zstd -t` / `gzip -t` and
+Fast Restore reject it. Adminer's own compressed exports from MySQL, MariaDB and
+PostgreSQL are left unfinished the same way when a query fails or is cancelled,
+and its plain SQL export ends with an `EXPORT FAILED` line that fails a restore.
 
 ## Tuning
 

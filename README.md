@@ -161,9 +161,17 @@ version 19 in the all-drivers build, which dumps every older server too.
 If `mysqldump` or `pg_dump` fails before 64 KiB of compressed output, the export is an error
 page (HTTP 500) with the client's message. After that the download has already started, so
 the stream is left unfinished: `zstd -t` (or `gzip -t`) and Fast Restore reject the file.
-The `gzip` and `Zstandard` outputs do the same when a table cannot be read or the database
-connection is lost; other row errors are written into the dump as comments by Adminer, and
-Adminer's own `gzip` output is not checked at all. A client that goes away stops the dump.
+On MySQL, MariaDB and PostgreSQL, Adminer's own export is checked too. A table that cannot be
+read, a query that fails or is cancelled (`KILL QUERY`, `statement_timeout`, `lock_timeout`), a
+lost connection or a PHP fatal error leaves the `gzip`, `gzip (pigz, parallel)` and both
+`Zstandard` files unfinished, so `zstd -t` / `gzip -t` and Fast Restore reject them. A plain
+SQL export (saved or shown in the browser) cannot be left unfinished: it ends with an
+`EXPORT FAILED` line, a syntax error that makes a restore fail when it gets there, so on
+MySQL the statements before it have run by then. A PHP worker that is killed outright cannot
+add that line, and plain CSV and TSV hold only the error text Adminer writes. On the other
+databases row errors are written into the dump as comments; only a fatal error or a killed
+worker leaves the compressed files unfinished.
+A client that goes away stops the dump.
 
 nginx serves HTML, CSS and JS with gzip; the export streams are left alone
 (their content types aren't in the filter's list), so a dump is never
@@ -274,9 +282,9 @@ connection strings as options (the tests assert the files the dump or the option
 absent), and leaves no work files behind;
 the native mysqldump / pg_dump exports are valid zstd that restores, export exactly the
 selection under odd names and every style, and a failing dump is an error page or a file that
-is refused; 150 MB exports match the plain dump byte for byte; restore on PostgreSQL 12 and 19;
-the lockout behind a proxy, the query log switch, and the nginx flavor ending with either of its
-daemons. The kit's ELF audit and microarchitecture gate are CI steps of their own, not part of
+is refused, also for a query that is killed or times out midway, on each of Adminer's outputs; 150 MB exports match the plain dump byte for byte; restore on PostgreSQL 12 and 19;
+the lockout behind a proxy, the query log switch, and the nginx flavor ending when either of its
+daemons exits, crashes or is killed. The kit's ELF audit and microarchitecture gate are CI steps of their own, not part of
 `tests.sh`. `TESTS=smoke` runs the subset CI repeats for arm64 under QEMU: health, the login page
 and extensions, and the read-only run.
 

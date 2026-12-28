@@ -737,7 +737,8 @@ form_post() {
     _n=$#
     for _f; do set -- "$@" --data-urlencode "$_f"; done
     shift "$_n"
-    curl -s --max-time 600 -o "$_file" -w '%{http_code}' -b "$_jar" --data-urlencode "token=$_tok" "$@" "$_url"
+    curl -s --max-time 600 ${RRATE:+--limit-rate "$RRATE"} -o "$_file" -w '%{http_code}' -b "$_jar" \
+        --data-urlencode "token=$_tok" "$@" "$_url"
 }
 # export_post URL JAR OUTPUT FILE [field]...: the export form with both styles on; a later field
 # (tables[]=, data[]=, or a style again) wins.
@@ -755,6 +756,32 @@ restore_to() {
 plain() { docker exec -i "$cont" zstd -dqc < "$1"; }
 zst_ok() { [ -s "$1" ] && docker exec -i "$cont" zstd -tq < "$1" 2>/dev/null; }
 count_re() { plain "$1" | grep -cE -- "$2" || true; }
+# refused FILE OUTPUT DB: an export that is not whole. Its own tool refuses a compressed one and Fast
+# Restore refuses every one.
+refused() {
+    case "$2" in
+        pigz|gz) [ -s "$1" ] && ! gzip -t "$1" 2>/dev/null || return 1 ;;
+        zst|pzst) [ -s "$1" ] && ! zst_ok "$1" || return 1 ;;
+        *) grep -q "^EXPORT FAILED" "$1" || return 1 ;;
+    esac
+    restore_to "$url" "$J" "$4" "$5" "$6" "$3" "$1" | grep -q "Restore FAILED"
+}
+# kill_dump OUTPUT FILE: export the table killed.big to a slow client, and KILL QUERY the SELECT that
+# reads it once it runs. Fails when there was no such query to kill.
+kill_dump() {
+    ( RRATE=600k export_post "$url/?server=$MYIP&username=root&db=killed&dump=" "$J" "$1" "$2" \
+        "tables[]=big" "data[]=big" > "$2.st" ) &
+    _curl=$!
+    _id=""
+    for _ in $(seq 1 300); do
+        _id="$(my_sql -e "select id from information_schema.processlist where db = 'killed' and command = 'Query' and info like 'SELECT%big%' limit 1")"
+        [ -n "$_id" ] && break
+        sleep 0.1
+    done
+    [ -n "$_id" ] && my_sql -e "kill query $_id"
+    wait "$_curl"
+    [ -n "$_id" ]
+}
 # no dump client or compressor is left running in the container, within 30 s.
 no_clients() {
     for _ in $(seq 1 30); do
@@ -882,6 +909,50 @@ SQL
     check "export mysql: a table that cannot be read fails the zstd outputs" \
         '[ -s "$RT/nosel.pzst" ] && [ -s "$RT/nosel.zst" ] && ! zst_ok "$RT/nosel.pzst" && ! zst_ok "$RT/nosel.zst"'
     check "export mysql: a table that cannot be read fails the pigz output" '[ -s "$RT/nosel.pigz" ] && ! gzip -t "$RT/nosel.pigz"'
+
+    # A query killed midway, the connection kept: the unbuffered result just ends early.
+    my_sql <<'SQL'
+create database killed; create database killed_r; use killed;
+set session cte_max_recursion_depth = 300000;
+create table big (v text);
+insert into big with recursive s(n) as (select 1 union all select n + 1 from s where n < 200000) select sha2(rand(), 512) from s;
+SQL
+    for o in pigz pzst zst gz text file; do
+        check "export mysql: KILL QUERY during a $o export: the SELECT was killed" 'kill_dump '"$o"' "$RT/kill.'"$o"'"'
+        check "export mysql: ... and the $o file is refused by its tool and by Fast Restore" \
+            'refused "$RT/kill.'"$o"'" '"$o"' killed_r mysql "$MYIP" root'
+    done
+
+    # Every export option at once, with every kind of object: nothing may look like a failure.
+    my_sql -e "create event exp.ev on schedule every 1 day do select 1"
+    for o in pzst gz text; do
+        st="$(export_post "$Q&dump=" "$J" "$o" "$RT/all.$o" "$@" "tables[]=v-view" triggers=1 routines=1 events=1 auto_increment=1 db_style=CREATE)"
+    done
+    check "export mysql: a dump of every kind of object with every option is complete (zstd, gzip, text)" \
+        'zst_ok "$RT/all.pzst" && gzip -t "$RT/all.gz" && ! grep -q "^EXPORT FAILED" "$RT/all.text" && grep -q "CREATE.*EVENT" "$RT/all.text" && grep -q "PROCEDURE" "$RT/all.text"'
+
+    # A fatal error never reaches the end of the dump. The row of fatal does not fit in memory_limit
+    # once escaped; the one of killed_mem is so far over it that PHP ends the worker on the spot, with
+    # nothing run after it. The first table is large enough for output to have left the server by then.
+    printf 'memory_limit = 32M\n' > "$RT/mem.ini"
+    chmod 644 "$RT/mem.ini"
+    for db in fatal:12000000 killed_mem:40000000; do
+        my_sql -e "create database ${db%:*}; create table ${db%:*}.aa (v varchar(128)); insert into ${db%:*}.aa with recursive s(n) as (select 1 union all select n + 1 from s where n < 1000) select sha2(rand(), 512) from s; insert into ${db%:*}.aa select sha2(rand(), 512) from ${db%:*}.aa; insert into ${db%:*}.aa select sha2(rand(), 512) from ${db%:*}.aa; create table ${db%:*}.zz (v longtext); insert into ${db%:*}.zz values (repeat('x', ${db#*:}))"
+    done
+    adm exp-mem -v "$RT/mem.ini:/usr/local/etc/php/conf.d/zz-mem.ini:ro"
+    adminer_login "$url" "$RT/mem.jar" server "$MYIP" root
+    for db in fatal killed_mem; do
+        for o in gz text pigz zst; do
+            export_post "$url/?server=$MYIP&username=root&db=$db&dump=" "$RT/mem.jar" "$o" "$RT/$db.$o" \
+                "tables[]=aa" "data[]=aa" "tables[]=zz" "data[]=zz" > /dev/null || true
+        done
+        for o in gz pigz zst; do
+            check "export mysql: $db: the $o output of a dump that died is refused by its tool" \
+                '[ -s "$RT/'"$db.$o"'" ] && case '"$o"' in zst) ! zst_ok "$RT/'"$db.$o"'" ;; *) ! gzip -t "$RT/'"$db.$o"'" ;; esac'
+        done
+    done
+    check "export mysql: a fatal error during the dump marks the SQL text" \
+        'docker logs "$cont" 2>&1 | grep -q "Allowed memory size" && grep -q "^EXPORT FAILED" "$RT/fatal.text"'
 }
 
 # shellcheck disable=SC2034 # variables are read by the evals in check()
@@ -989,6 +1060,46 @@ SQL
     check "export pgsql: a pg_dump that fails before the first byte is an error page" '[ "$st" = 500 ] && grep -q "pg_dump failed" "$RT/r"'
     export_post "$F" "$RT/lim.jar" pzst "$RT/nosel.zst" "data[]=zz_nosel" table_style= > /dev/null
     check "export pgsql: a table that cannot be read fails the zstd output" '[ -s "$RT/nosel.zst" ] && ! zst_ok "$RT/nosel.zst"'
+
+    # A SELECT that the server cancels, the connection kept: statement_timeout on the second table.
+    pg_sql -c "create database pto" -c "create database pto_r"
+    pg_sql -d pto <<SQL
+create table aa_big (v text); insert into aa_big select md5(random()::text) from generate_series(1, 20000);
+create table zz_slow (a int); insert into zz_slow select generate_series(1, 10);
+alter table zz_slow enable row level security; create policy p on zz_slow using (pg_sleep(1)::text = '');
+create role slow login password '$RESTORE_PW'; alter role slow set statement_timeout = '3s';
+grant select on aa_big, zz_slow to slow;
+SQL
+    adminer_login "$url" "$RT/slow.jar" pgsql "$PGIP" slow
+    for o in pigz pzst zst gz text file; do
+        export_post "$url/?pgsql=$PGIP&username=slow&db=pto&ns=public&dump=" "$RT/slow.jar" "$o" "$RT/st.$o" \
+            "tables[]=aa_big" "data[]=aa_big" "tables[]=zz_slow" "data[]=zz_slow" table_style=CREATE > /dev/null
+        check "export pgsql: statement_timeout during a $o export: the file is refused by its tool and by Fast Restore" \
+            'refused "$RT/st.'"$o"'" '"$o"' pto_r pgsql "$PGIP" postgres'
+    done
+    # lock_timeout while Adminer lists the tables: without the check the dump is complete and empty.
+    pg_sql -c "alter role slow set lock_timeout = '500ms'"
+    docker exec -d "$PG" psql -U postgres -d pto -c "begin; lock table aa_big in access exclusive mode; select pg_sleep(60); rollback"
+    for _ in $(seq 1 100); do
+        [ "$(pg_sql -d pto -c "select count(*) from pg_locks where mode = 'AccessExclusiveLock' and granted and relation = 'aa_big'::regclass")" = 1 ] && break
+        sleep 0.1
+    done
+    export_post "$url/?pgsql=$PGIP&username=slow&db=pto&ns=public&dump=" "$RT/slow.jar" pzst "$RT/lt.zst" \
+        "tables[]=aa_big" "data[]=aa_big" table_style=CREATE > /dev/null
+    check "export pgsql: lock_timeout during an export leaves a file that zstd refuses" '[ -s "$RT/lt.zst" ] && ! zst_ok "$RT/lt.zst"'
+    pg_sql -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = 'pto'" > /dev/null
+
+    # Every export option at once, with every kind of object: nothing may look like a failure.
+    set --
+    while IFS= read -r t; do set -- "$@" "tables[]=$t" "data[]=$t"; done < "$RT/xp.tables"
+    pg_sql -d expdb -c 'create function touch() returns trigger language plpgsql as $$begin return new; end$$' \
+        -c 'create trigger tr before insert on "a-b" for each row execute function touch()' \
+        -c 'create domain posint as int check (value > 0)'
+    for o in pzst gz text; do
+        export_post "$Q" "$J" "$o" "$RT/all.$o" "$@" "tables[]=v-view" triggers=1 types=1 routines=1 auto_increment=1 db_style=CREATE > /dev/null
+    done
+    check "export pgsql: a dump of every kind of object with every option is complete (zstd, gzip, text)" \
+        'zst_ok "$RT/all.pzst" && gzip -t "$RT/all.gz" && ! grep -q "^EXPORT FAILED" "$RT/all.text" && grep -q "CREATE TYPE" "$RT/all.text" && grep -q "CREATE TRIGGER" "$RT/all.text"'
 }
 
 # A 160 MB dump of hardly compressible rows through each compressing output, byte for byte against

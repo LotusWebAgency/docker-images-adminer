@@ -5,7 +5,7 @@
  *
  *   DumpPipe          a compressor process fed without deadlocks
  *   NativeDump        the checks and the streaming of the mysqldump / pg_dump exports
- *   AdminerDumpGuard  notices that Adminer's own dump went wrong (pigz, zstd output)
+ *   AdminerDumpGuard  notices that Adminer's own dump went wrong, and spoils the file
  *
  * @author Vasilii Dementev
  * @license https://www.apache.org/licenses/LICENSE-2.0
@@ -395,38 +395,140 @@ final class NativeDump
     }
 }
 
-/** Adminer's own dump writes a failed query into the file as a comment and carries on. The
- *  compressing outputs ask here, at their end, whether the dump is whole. */
+/** Adminer's own dump writes a failed query into the file as a comment and carries on, and a
+ *  MySQL query that is killed midway just ends early. On MySQL, MariaDB and PostgreSQL every query
+ *  of an export is watched: one failure and the compressing outputs leave their frame unfinished
+ *  (they ask here at their end), and an SQL text or file output gets a statement no server accepts.
+ *  Adminer's own gzip output writes a complete member per chunk, so it is replaced here by one
+ *  streaming member, finished only when the dump is whole. */
 class AdminerDumpGuard extends Adminer\Plugin
 {
+    /** A syntax error for mysql and psql, so Fast Restore does not report such a file as restored. */
+    const SQL_POISON = "\n\nEXPORT FAILED, THIS DUMP IS INCOMPLETE;\n";
+
     private static $failed = false;
+    private static $watching = false;
+    /** The result of the latest query: an unbuffered one reports a failed fetch only while it lives. */
+    private static $result = null;
 
     static function failed(): bool
     {
-        $error = error_get_last();
-        return self::$failed || connection_aborted()
-            || ($error && ($error['type'] & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR)));
+        return self::$failed || connection_aborted() || self::crashed();
     }
 
-    /** A table that cannot be read at all (no privilege, broken) fails the dump. */
-    function dumpData($table, $style, $query)
+    private static function crashed(): bool
     {
-        if ($style && $query == '' && in_array(\Adminer\DRIVER, array('server', 'pgsql'), true)
-            && !\Adminer\connection()->query('SELECT * FROM ' . \Adminer\table($table) . ' LIMIT 0')
-        ) {
-            self::$failed = true;
-            error_log('[export] cannot read a table: ' . \Adminer\connection()->error);
+        $error = error_get_last();
+        return $error
+            && ($error['type'] & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR));
+    }
+
+    private static function fail(string $reason): void
+    {
+        self::$failed = true;
+        error_log('[export] ' . substr($reason, 0, 1000));
+    }
+
+    /** From the first call of an export on; the other pages are none of the guard's business. */
+    private static function watch(): bool
+    {
+        if (!self::$watching && isset($_POST['output']) && in_array(\Adminer\DRIVER, array('server', 'pgsql'), true)) {
+            self::$watching = true;
+            // A fatal error never reaches dumpFooter().
+            register_shutdown_function(static function () {
+                if (self::crashed()) {
+                    self::poison();
+                }
+            });
         }
+        return self::$watching;
+    }
+
+    /** Adminer's own gzip output, as one member. */
+    function dumpHeaders($identifier, $multi_table = false)
+    {
+        if (($_POST['output'] ?? '') !== 'gz') {
+            return null;
+        }
+        $format = preg_match('~sql~', $_POST['format'] ?? '') ? 'sql' : ($multi_table ? 'tar' : 'csv');
+        header('Content-Type: application/x-gzip');
+        $context = deflate_init(ZLIB_ENCODING_GZIP);
+        ob_start(static function (string $data, int $state) use ($context): string {
+            $flush = ZLIB_NO_FLUSH;
+            if ($state & PHP_OUTPUT_HANDLER_FINAL) {
+                // Without ZLIB_FINISH there is no trailer, and `gzip -t` refuses the file.
+                $flush = self::failed() ? ZLIB_SYNC_FLUSH : ZLIB_FINISH;
+            }
+            return (string)deflate_add($context, $data, $flush);
+        }, 65536);
+        return $format;
+    }
+
+    function executeQuery($query, $execute)
+    {
+        if (!self::$watching) {
+            return null;
+        }
+        self::$result = $execute();
+        if (self::$result === false) {
+            $connection = \Adminer\connection();
+            self::fail('a query failed during the dump: ' . ($connection ? $connection->error : '') . ' -- ' . $query);
+        }
+        return self::$result;
+    }
+
+    function dumpDatabase($db)
+    {
+        self::watch();
         return null;
     }
 
-    /** A connection lost on the way fails the dump. */
+    function dumpTable($table, $style, $view = 0)
+    {
+        self::watch();
+        return null;
+    }
+
+    /** Run Adminer's own dumpData(), then ask whether the rows stopped before the end. */
+    function dumpData($table, $style, $query, array $select = array(), array $where = array(), array $group = array(), array $order = array())
+    {
+        if (!self::watch()) {
+            return null;
+        }
+        self::$result = null;
+        (new \Adminer\Adminer())->dumpData($table, $style, $query, $select, $where, $group, $order);
+        $connection = \Adminer\connection();
+        if ($style && (!empty($connection->errno)
+            || (self::$result instanceof \PDOStatement && !in_array(self::$result->errorCode(), array(null, '', '00000'), true)))
+        ) {
+            self::fail('reading the rows of a table failed: ' . $connection->error);
+        }
+        self::$result = null;
+        return true; // done, Adminer's own dumpData() must not run again
+    }
+
+    /** The end of the dump: a connection lost on the way fails it, and an SQL text is marked. */
     function dumpFooter()
     {
-        if (in_array(\Adminer\DRIVER, array('server', 'pgsql'), true) && !\Adminer\connection()->query('SELECT 1')) {
-            self::$failed = true;
-            error_log('[export] the database connection was lost during the dump');
+        if (!self::watch()) {
+            return null;
+        }
+        if (!\Adminer\connection()->query('SELECT 1')) {
+            self::fail('the database connection was lost during the dump');
+        }
+        if (self::$failed) {
+            self::poison();
         }
         return null;
+    }
+
+    /** Mark an SQL text or file output of Adminer's own. A compressed one is left unfinished
+     *  instead, and nothing restores a CSV. */
+    private static function poison(): void
+    {
+        $output = (string)($_POST['output'] ?? '');
+        if (($output === 'text' || $output === 'file') && preg_match('~sql~', (string)($_POST['format'] ?? ''))) {
+            echo self::SQL_POISON;
+        }
     }
 }
