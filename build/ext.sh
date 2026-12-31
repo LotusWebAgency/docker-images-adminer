@@ -23,12 +23,12 @@ CONF_DIR=/usr/local/etc/php/conf.d
 OUT=/out
 IC=/opt/oracle/instantclient
 
-# Oracle Instant Client 23.26.2.0.0 (Basic and SDK) and PECL oci8 3.4.1.
-IC_URL=https://download.oracle.com/otn_software/linux/instantclient/2326200
-IC_BASIC="instantclient-basic-linux.x64-23.26.2.0.0.zip"
-IC_BASIC_SHA256=ef89a019219b5c40e8e79d8c17f431bcd46ec1e7323f0ab7958fcc0616b13d65
-IC_SDK="instantclient-sdk-linux.x64-23.26.2.0.0.zip"
-IC_SDK_SHA256=b49ce017cb1c8035b0506289f95cd6ee69173632e2795e4520fd2a38b51fbedb
+# Oracle Instant Client 23.26.4.0.0 (Basic and SDK) and PECL oci8 3.4.1.
+IC_URL=https://download.oracle.com/otn_software/linux/instantclient/2326400
+IC_BASIC="instantclient-basic-linux.x64-23.26.4.0.0.zip"
+IC_BASIC_SHA256=cab59aa3b411b3b50898e456fa9aabfe48d67e25cbc1bb23303800390ce7de26
+IC_SDK="instantclient-sdk-linux.x64-23.26.4.0.0.zip"
+IC_SDK_SHA256=75b7b72c378693eca8f3e0502f2d035612baec43be1e75760839cc87c437fb01
 OCI8_URL=https://pecl.php.net/get/oci8-3.4.1.tgz
 OCI8_SHA256=c6d612bc750d551dfc15b969346f6a67167f4441f08943adaa3e7fda5d90dd2b
 
