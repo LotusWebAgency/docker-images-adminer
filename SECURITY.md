@@ -52,7 +52,7 @@ which reads package databases, cannot see it. It moves only when someone bumps t
 `Dockerfile.nginx`: watch [nginx.org's security advisories](https://nginx.org/en/security_advisories.html)
 and report a missed one here. Adminer and its driver plugins are vendored here. pdo_dblib is
 built from the PHP source tarball of the base's exact version (checksum from php.net); the
-Oracle Instant Client (23.26.2.0.0) and PECL oci8 (3.4.1) are pinned by version and sha256 in
+Oracle Instant Client (23.26.4.0.0) and PECL oci8 (3.4.1) are pinned by version and sha256 in
 `build/ext.sh`, so they move only when someone bumps those pins. PHP itself and the Wolfi
 libraries arrive with `lotuswebagency/php` and the weekly rebuild.
 
